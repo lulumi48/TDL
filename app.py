@@ -7,16 +7,20 @@ import secrets
 import sqlite3
 import tempfile
 import time
+import unicodedata
 from collections import Counter, OrderedDict
 from pathlib import Path
+from uuid import uuid4
 
 import click
 import openpyxl
-from flask import Flask, abort, redirect, render_template_string, request, send_file, session
+from flask import Flask, abort, g, redirect, render_template_string, request, send_file, session, url_for
+from PIL import Image
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from drive_store import Database, StorageUnavailable
+from excel_import import ExcelImportError, parse_excel
 
 ROOT = Path(__file__).resolve().parent
 PRODUCTION = os.environ.get("TDL_PRODUCTION") == "1"
@@ -44,7 +48,24 @@ DATA_DIR = (
 )
 store = Database.from_environment(DATA_DIR / "rd.sqlite", PRODUCTION)
 db = store.transaction
-FIELDS = ['Item','專案類別','負責人員','業務','研發或PM','客戶名稱','客戶狀態','客戶類型','市場','專案名稱','專案內容','進度說明','執行狀態','工程','工程負責','日期','更新日期','預計結案日期','圖','備註','統計專案數','客戶編號','專案編號','產品料號']
+FIELDS = ['Item','專案類別','負責人員','業務','研發或PM','客戶名稱','客戶狀態','客戶類型','專案名稱','專案內容','進度說明','執行狀態','工程','工程負責','日期','更新日期','預計結案日期','圖','備註']
+REMOVED_FIELDS = {"市場", "統計專案數", "客戶編號", "專案編號", "產品料號"}
+EDIT_FIELDS = [field for field in FIELDS if field != "圖"]
+EXCEL_FIELDS = [field for field in EDIT_FIELDS if field != "負責人員"]
+SALES = tuple(dict.fromkeys(name.strip() for name in os.environ.get("TDL_SALES", "").split(",") if name.strip()))
+if PRODUCTION and not SALES:
+    raise RuntimeError("Set TDL_SALES to the comma-separated sales roster.")
+MIB = 1024 ** 2
+UPLOAD_FIELDS = (
+    ("images", "image", "圖片", 5, 8 * MIB),
+)
+IMAGE_TYPES = {
+    "JPEG": ("image/jpeg", ".jpg"), "PNG": ("image/png", ".png"),
+    "WEBP": ("image/webp", ".webp"), "GIF": ("image/gif", ".gif"),
+}
+EXCEL_PREVIEWS = OrderedDict()
+EXCEL_PREVIEW_AGE = 15 * 60
+EXCEL_PREVIEW_COUNT = 8
 REVIEW_STATES = ('草稿', '待審核', '已核准', '退回')
 FAILED_LOGINS = OrderedDict()
 PASSWORD_HASH_METHOD = "pbkdf2:sha256:1000000"
@@ -97,7 +118,7 @@ def init(source):
                 password = secrets.token_urlsafe(16)
                 credentials.append((username, password))
                 conn.execute("INSERT INTO users VALUES (?, ?, ?, ?)", (username, sheet.title.strip(), hash_password(password), "staff"))
-                headers = {cell.column: str(cell.value).strip() for cell in sheet[1] if cell.value}
+                headers = {cell.column: str(cell.value).strip() for cell in sheet[1] if cell.value and str(cell.value).strip() not in REMOVED_FIELDS}
                 merged = {}
                 for cells in sheet.merged_cells.ranges:
                     if cells.min_row <= 1:
@@ -158,7 +179,11 @@ def add_response_headers(response):
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    nonce = getattr(g, "csp_nonce", "")
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
+        f"script-src 'nonce-{nonce}'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    )
     return response
 
 
@@ -166,14 +191,26 @@ BASE='''<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="vi
 def page(body,**kw): return render_template_string(BASE+body+'</main></html>',**kw)
 @app.before_request
 def guard():
- if request.endpoint == 'health':
-  return
- if 'csrf' not in session:
-  session['csrf'] = secrets.token_hex(24)
- if request.method == 'POST' and not secrets.compare_digest(request.form.get('csrf', '').encode(), session['csrf'].encode()):
-  abort(400)
- if request.endpoint != 'login' and not session.get('user'):
-  return redirect('/login')
+    g.csp_nonce = secrets.token_urlsafe(18)
+    if request.endpoint == "health":
+        return
+    if request.endpoint != "login" and not session.get("user"):
+        return redirect("/login")
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_hex(24)
+    if request.method == "POST":
+        if request.endpoint == "edit" and request.mimetype == "multipart/form-data":
+            request.max_content_length = 50 * MIB
+        token = request.form.get("csrf", "").encode()
+        if not secrets.compare_digest(token, session["csrf"].encode()):
+            abort(400)
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return page("<section><p>這次上傳超過 50 MB，請分次上傳後再儲存。</p></section>"), 413
+
+
 def admin(): return session.get('role')=='admin'
 def getreport(i):
  with db() as c: r=c.execute('SELECT * FROM reports WHERE id=?',(i,)).fetchone()
@@ -223,9 +260,45 @@ def password():
    else:
     msg = '原密碼錯誤或新密碼長度須為 12 至 256 字元'
  return page('<section><h2>修改密碼</h2><form method="post">'+TOKEN+'<label>原密碼<input type="password" name="old" required></label><label>新密碼（至少12字元）<input type="password" name="new" required></label><button>更新</button></form>{{msg}}</section>',msg=msg)
+def report_values(data):
+    values = {key: data.get(key, "") for key in FIELDS}
+    attachments = data.get("_attachments", [])
+    pictures = [item["name"] for item in attachments if item["kind"] == "image"]
+    values["圖"] = "\n".join(filter(None, [values["圖"], *pictures]))
+    return values
+
+
+def search_key(value):
+    return unicodedata.normalize("NFKC", value or "").casefold()
+
+
+def matches(query, values):
+    haystack = " ".join(search_key(str(value or "")) for value in values)
+    return all(term in haystack for term in search_key(query).split())
+
+
 def rows():
- with db() as c: rr=c.execute('SELECT * FROM reports ORDER BY id DESC' if admin() else 'SELECT * FROM reports WHERE owner=? ORDER BY id DESC',() if admin() else (session['user'],)).fetchall()
- return [(r,json.loads(r['data'])) for r in rr if (not request.args.get('owner') or r['owner']==request.args['owner']) and (not request.args.get('state') or r['state']==request.args['state']) and request.args.get('q','').lower() in r['data'].lower()]
+    query = "SELECT reports.*, users.display AS owner_display FROM reports LEFT JOIN users ON users.name=reports.owner"
+    args = ()
+    if not admin():
+        query += " WHERE reports.owner=?"
+        args = (session["user"],)
+    with db() as connection:
+        results = connection.execute(query + " ORDER BY reports.id DESC", args).fetchall()
+
+    keyword = request.args.get("q", "")
+    owner = request.args.get("owner", "")
+    state = request.args.get("state", "")
+    reports = []
+    for row in results:
+        data = report_values(json.loads(row["data"]))
+        personnel = (row["owner"], row["owner_display"])
+        if (matches(owner, personnel) and matches(state, (row["state"],)) and
+                matches(keyword, (*personnel, row["state"], row["comment"], *data.values()))):
+            reports.append((row, data))
+    return reports
+
+
 def customer_statistics(reports):
     counts = Counter()
     for _, data in reports:
@@ -238,34 +311,383 @@ def customer_statistics(reports):
 @app.get('/')
 def home():
  rr=rows(); counts={s:sum(r['state']==s for r,d in rr) for s in REVIEW_STATES}
- return page('''<h1>{{'部門總覽' if admin else '個人工作報告'}}</h1><div class="grid">{% for k,v in counts.items() %}<div class="stat">{{k}}<br><b>{{v}}</b></div>{% endfor %}</div><section><form><div class="grid"><label>關鍵字<input name="q" value="{{request.args.get('q','')}}"></label>{% if admin %}<label>人員帳號<input name="owner" value="{{request.args.get('owner','')}}"></label>{% endif %}<label>審核狀態<select name="state"><option value="">全部</option>{% for s in counts %}<option {% if request.args.get('state')==s %}selected{% endif %}>{{s}}</option>{% endfor %}</select></label></div><button>搜尋</button> <a class="btn" href="/edit/0">新增報告</a> <a class="btn" href="/export?{{request.query_string.decode()}}">匯出 Excel</a></form></section>{% if admin %}<section style="overflow:auto"><h2>客戶統計</h2><p>目前篩選範圍內共有 {{customers|length}} 位客戶。</p>{% if customers %}<table><thead><tr><th>客戶</th><th>報告數</th></tr></thead><tbody>{% for customer, total in customers.most_common(10) %}<tr><td>{{customer}}</td><td>{{total}}</td></tr>{% endfor %}</tbody></table>{% endif %}</section>{% endif %}<section style="overflow:auto"><p>共 {{rr|length}} 筆</p><table><tr><th>人員</th><th>客戶</th><th>專案</th><th>執行狀態</th><th>審核</th><th>操作</th></tr>{% for r,d in rr %}<tr><td>{{r.owner}}</td><td>{{d.get('客戶名稱','')}}</td><td>{{d.get('專案名稱') or d.get('專案內容','')|truncate(65)}}</td><td>{{d.get('執行狀態','')}}</td><td>{{r.state}}</td><td><a href="/edit/{{r.id}}">查看／編輯</a></td></tr>{% endfor %}</table></section>''',rr=rr,counts=counts,admin=admin(),customers=customer_statistics(rr) if admin() else None)
-@app.route('/edit/<int:i>',methods=['GET','POST'])
+ return page('''<h1>{{'部門總覽' if admin else '個人工作報告'}}</h1><div class="grid">{% for k,v in counts.items() %}<div class="stat">{{k}}<br><b>{{v}}</b></div>{% endfor %}</div><section><form><div class="grid"><label>關鍵字<input name="q" value="{{request.args.get('q','')}}"></label>{% if admin %}<label>人員帳號或姓名<input name="owner" value="{{request.args.get('owner','')}}"></label>{% endif %}<label>審核狀態<select name="state"><option value="">全部</option>{% for s in counts %}<option {% if request.args.get('state')==s %}selected{% endif %}>{{s}}</option>{% endfor %}</select></label></div><button>搜尋</button> <a class="btn" href="/edit/0">新增報告</a> <a class="btn" href="/edit/0#excel-import">匯入 Excel</a> <a class="btn" href="{{url_for('export', q=request.args.get('q',''), owner=request.args.get('owner',''), state=request.args.get('state',''))}}">匯出 Excel</a></form></section>{% if admin %}<section style="overflow:auto"><h2>客戶統計</h2><p>目前篩選範圍內共有 {{customers|length}} 位客戶。</p>{% if customers %}<table><thead><tr><th>客戶</th><th>報告數</th></tr></thead><tbody>{% for customer, total in customers.most_common(10) %}<tr><td>{{customer}}</td><td>{{total}}</td></tr>{% endfor %}</tbody></table>{% endif %}</section>{% endif %}<section style="overflow:auto"><p>共 {{rr|length}} 筆</p><table><tr><th>人員</th><th>客戶</th><th>專案</th><th>執行狀態</th><th>審核</th><th>操作</th></tr>{% for r,d in rr %}<tr><td>{{r.owner}}</td><td>{{d.get('客戶名稱','')}}</td><td>{{d.get('專案名稱') or d.get('專案內容','')|truncate(65)}}</td><td>{{d.get('執行狀態','')}}</td><td>{{r.state}}</td><td><a href="/edit/{{r.id}}">查看／編輯</a></td></tr>{% endfor %}</table></section>''',rr=rr,counts=counts,admin=admin(),customers=customer_statistics(rr) if admin() else None)
+class AttachmentError(ValueError):
+    pass
+
+
+def attachment_name(value):
+    leaf = value.replace("\\", "/").rsplit("/", 1)[-1]
+    return "".join(char for char in leaf if not unicodedata.category(char).startswith("C")).strip()
+
+
+def image_type(content):
+    try:
+        with Image.open(io.BytesIO(content), formats=list(IMAGE_TYPES)) as picture:
+            if picture.width * picture.height > 24_000_000:
+                raise AttachmentError("圖片解析度過高，請縮小後再上傳。")
+            mime, extension = IMAGE_TYPES[picture.format]
+            picture.verify()
+    except (OSError, SyntaxError, Image.DecompressionBombError) as error:
+        raise AttachmentError("圖片無法讀取。請上傳 JPG、PNG、WebP 或 GIF。") from error
+    return mime, extension
+
+
+def pending_attachments(data):
+    result = []
+    for field, kind, title, limit, size in UPLOAD_FIELDS:
+        old_count = sum(item["kind"] == kind for item in data.get("_attachments", []))
+        files = [file for file in request.files.getlist(field) if file.filename]
+        if old_count + len(files) > limit:
+            raise AttachmentError(f"每份報告最多可有 {limit} 個{title}。")
+        for file in files:
+            content = file.stream.read(size + 1)
+            if not content or len(content) > size:
+                raise AttachmentError(f"每個{title}須有內容且小於或等於 {size // MIB} MB。")
+            name = attachment_name(file.filename)
+            stem, _ = os.path.splitext(name)
+            mime, extension = image_type(content)
+            name = (stem.strip() or "圖片")[:110] + extension
+            result.append((kind, name, mime, content))
+    return result
+
+
+def apply_report_change(report_id, original, data, state, comment, owner, uploads):
+    new_attachments = []
+    sqlite_updated = False
+    try:
+        with db(write=True) as connection:
+            if original:
+                revision = request.form.get("revision")
+                fresh = connection.execute("SELECT updated FROM reports WHERE id=?", (report_id,)).fetchone()
+                if revision != original["updated"] or not fresh or fresh["updated"] != revision:
+                    abort(409, "這份報告已有更新。請重新載入後再儲存。")
+
+            for kind, name, mime, content in uploads:
+                file_id = store.save_attachment(name, mime, content)
+                new_attachments.append({
+                    "id": uuid4().hex, "file": file_id, "kind": kind, "name": name, "mime": mime
+                })
+            if new_attachments:
+                data.setdefault("_attachments", []).extend(new_attachments)
+            values = json.dumps(data, ensure_ascii=False)
+            stamp = now()
+            if original:
+                connection.execute(
+                    "UPDATE reports SET data=?,state=?,comment=?,updated=? WHERE id=?",
+                    (values, state, comment, stamp, report_id),
+                )
+            else:
+                report_id = connection.execute(
+                    "INSERT INTO reports(owner,data,state,comment,source,updated) VALUES (?,?,?,?,?,?)",
+                    (owner, values, state, comment, "網頁新增", stamp),
+                ).lastrowid
+            connection.execute(
+                "INSERT INTO history(report,actor,stamp,data,state,comment) VALUES (?,?,?,?,?,?)",
+                (report_id, session["user"], stamp, values, state, comment),
+            )
+            sqlite_updated = True
+    except Exception as error:
+        # A Drive timeout after the SQLite write can mean Drive already saved the references.
+        if not (sqlite_updated and isinstance(error, StorageUnavailable)):
+            for attachment in new_attachments:
+                try:
+                    store.discard_attachment(attachment["file"])
+                except Exception:
+                    app.logger.warning("Could not clean up an attachment from an unsuccessful report upload.")
+        raise
+    return report_id
+
+
+EDIT_TEMPLATE = """
+<style>
+.uploads {margin: 1.3rem 0; display: grid; gap: 1rem}
+.uploads h3 {margin: 0 0 .45rem}
+.drop-zone {display:block; padding: .95rem; border: 2px dashed #a9bfd4; border-radius: 8px; background:#f6f9fc}
+.drop-zone[data-dragging="true"] {background:#deedf9; border-color:#245d98}
+.drop-zone input {margin-top:.55rem; background:white}
+.upload-status {min-height:1.25em; margin:.45rem 0 0; color:#405974}
+.report-images {display:flex; flex-wrap:wrap; gap: .75rem; padding:0; list-style:none}
+.report-images a {display:grid; gap:.35rem; width:min(160px, 100%); overflow-wrap:anywhere}
+.report-images img {width:100%; height:104px; object-fit:contain; border-radius:.4rem; background:#eef3f8}
+</style>
+<section>
+  <h2>工作報告 {{i or '新增'}}</h2>
+  <p>{{r.state if r else '草稿'}}　{{r.source if r else ''}}　{{r.comment if r else ''}}</p>
+  {% if error %}<p role="alert">{{error}}</p>{% endif %}
+  {% if notice %}<p role="status">{{notice}}</p>{% endif %}
+  <form method="post" enctype="multipart/form-data">
+    """ + TOKEN + """
+    {% if r %}<input type="hidden" name="revision" value="{{r.updated}}">{% endif %}
+    <div class="grid">
+    {% for k in fields %}
+      <label {% if k in ['專案內容','進度說明','備註'] %}style="grid-column:1/-1"{% endif %}>
+        {{k}}
+        {% if k in ['專案內容','進度說明','備註'] %}
+          <textarea name="{{k}}" {% if not editable %}readonly{% endif %}>{{d.get(k,'')}}</textarea>
+        {% elif k == '業務' and editable %}
+          <select name="{{k}}">
+            <option value="">請選擇業務</option>
+            {% if legacy_sales and legacy_sales not in sales %}
+              <option value="{{legacy_sales}}" {% if d.get(k)==legacy_sales %}selected{% endif %}>{{legacy_sales}}（既有）</option>
+            {% endif %}
+            {% for person in sales %}
+              <option value="{{person}}" {% if d.get(k)==person %}selected{% endif %}>{{person}}</option>
+            {% endfor %}
+          </select>
+        {% else %}
+          <input name="{{k}}" value="{{d.get(k,'')}}" {% if k=='客戶類型' %}list="types"{% endif %} {% if not editable or k=='負責人員' %}readonly{% endif %}>
+        {% endif %}
+      </label>
+    {% endfor %}
+    </div>
+    <datalist id="types">{% for t in types %}<option value="{{t}}">{% endfor %}</datalist>
+    <div class="uploads">
+      <div>
+        <h3>圖片</h3>
+        {% if d.get('圖') %}<p class="muted">{{d['圖']}}</p>{% endif %}
+        {% if images %}
+          <ul class="report-images">
+          {% for item in images %}
+            <li><a href="{{url_for('report_attachment', report_id=i, attachment_id=item.id)}}">
+            <img loading="lazy" src="{{url_for('report_attachment', report_id=i, attachment_id=item.id)}}" alt=""><span>{{item.name}}</span></a></li>
+          {% endfor %}
+          </ul>
+        {% endif %}
+        {% if editable and images|length < 5 %}
+          <label class="drop-zone" data-remaining="{{5 - images|length}}" data-size="{{8 * mib}}">
+            將圖片拖到這裡，或點選檔案
+            <input name="images" type="file" aria-describedby="images-status" accept="image/jpeg,image/png,image/webp,image/gif" multiple>
+            <small>JPG、PNG、WebP、GIF。每張最多 8 MB，每份報告最多 5 張。</small>
+          </label>
+          <p id="images-status" class="upload-status" aria-live="polite"></p>
+        {% endif %}
+      </div>
+    </div>
+    {% if editable %}
+      <button name="action" value="save">儲存草稿</button>
+      <button name="action" value="submit">提交審核</button>
+      <div id="excel-import" class="uploads">
+        <h3>匯入既有 Excel 報告</h3>
+        {% if excel_choices %}
+          <input type="hidden" name="excel_token" value="{{excel_token}}">
+          <label>要帶入的資料列
+            <select name="excel_row">
+              <option value="">請選擇工作表及資料列</option>
+              {% for choice in excel_choices %}
+                <option value="{{loop.index0}}">{{choice.label}}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <button name="action" value="apply_excel">帶入選取列</button>
+        {% endif %}
+        <label>選擇 Excel 檔案
+          <input name="excel" type="file" accept=".xlsx,.xlsm,.xls">
+        </label>
+        <small>上限 12 MB。匯入會填入表單，確認後再儲存或送審。</small>
+        <div><button name="action" value="import_excel">讀取 Excel 並帶入</button></div>
+      </div>
+    {% endif %}
+    {% if admin and r and r.state=='待審核' %}
+      <label>主管意見<textarea name="comment"></textarea></label>
+      <button name="action" value="approve">核准</button>
+      <button name="action" value="return">退回</button>
+    {% endif %}
+    {% if r and r.owner==session.user and r.state=='已核准' %}
+      <button name="action" value="reopen">重新開啟更新</button>
+    {% endif %}
+  </form>
+</section>
+<section>
+  <h3>歷史紀錄</h3>
+  {% for h, fields in hist %}
+    <details>
+      <summary>{{h.stamp}}　{{h.actor}}　{{h.state}}　{{h.comment}}</summary>
+      <pre style="white-space:pre-wrap">{{fields}}</pre>
+    </details>
+  {% endfor %}
+</section>
+{% if editable %}
+<script nonce="{{g.csp_nonce}}">
+for (const zone of document.querySelectorAll(".drop-zone")) {
+  const input = zone.querySelector("input");
+  const status = document.getElementById(input.getAttribute("aria-describedby"));
+  const limit = Number(zone.dataset.remaining);
+  const maxSize = Number(zone.dataset.size);
+  let selected = [];
+  function select(files) {
+    const next = [...selected];
+    for (const file of files) {
+      if (!next.some(item => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified)) next.push(file);
+    }
+    let error = "";
+    if (next.length > limit) error = "此欄位剩餘 " + limit + " 個上傳名額。";
+    else if (next.some(file => file.size === 0 || file.size > maxSize)) error = "有檔案沒有內容或超過大小限制。";
+    else selected = next;
+    const transfer = new DataTransfer();
+    for (const file of selected) transfer.items.add(file);
+    input.files = transfer.files;
+    const text = selected.length ? "待上傳：" + selected.map(file => file.name).join("、") : "";
+    status.replaceChildren(document.createTextNode([error, text].filter(Boolean).join(" ")));
+    if (selected.length) {
+      const clear = document.createElement("button");
+      clear.type = "button";
+      clear.textContent = "清除待上傳";
+      clear.style.marginLeft = ".5rem";
+      clear.addEventListener("click", () => { selected = []; select([]); });
+      status.append(clear);
+    }
+  }
+  input.addEventListener("change", () => select([...input.files]));
+  zone.addEventListener("dragover", event => { event.preventDefault(); zone.dataset.dragging = "true"; });
+  zone.addEventListener("dragleave", event => { if (!(event.relatedTarget instanceof Node) || !zone.contains(event.relatedTarget)) delete zone.dataset.dragging; });
+  zone.addEventListener("drop", event => {
+    event.preventDefault();
+    delete zone.dataset.dragging;
+    select([...event.dataTransfer.files]);
+  });
+}
+</script>
+{% endif %}
+"""
+
+
+def remember_excel_preview(report_id, revision, rows):
+    instant = time.monotonic()
+    while EXCEL_PREVIEWS and (
+        len(EXCEL_PREVIEWS) >= EXCEL_PREVIEW_COUNT
+        or instant - next(iter(EXCEL_PREVIEWS.values()))[0] >= EXCEL_PREVIEW_AGE
+    ):
+        EXCEL_PREVIEWS.popitem(last=False)
+    token = secrets.token_urlsafe(24)
+    EXCEL_PREVIEWS[token] = (instant, session["user"], report_id, revision, rows)
+    return token
+
+
+def read_excel_preview(report_id, revision, token):
+    cached = EXCEL_PREVIEWS.get(token)
+    if not cached:
+        raise ExcelImportError("找不到這次匯入，請重新上傳 Excel。")
+    created, owner, target, original_revision, rows = cached
+    if time.monotonic() - created >= EXCEL_PREVIEW_AGE:
+        EXCEL_PREVIEWS.pop(token, None)
+        raise ExcelImportError("這次匯入已逾時，請重新上傳 Excel。")
+    if (owner, target, original_revision) != (session["user"], report_id, revision):
+        raise ExcelImportError("這次匯入與目前的報告不符，請重新上傳 Excel。")
+    return rows
+
+
+def fill_excel_fields(data, row):
+    values = row.values.copy()
+    excel_sales = values.pop("業務", "")
+    other_sales = ""
+    if excel_sales:
+        person = next((person for person in SALES if search_key(person) == search_key(excel_sales)), None)
+        if person:
+            values["業務"] = person
+        else:
+            other_sales = " Excel 的業務不在目前名單中，請在下拉選單選擇。"
+    data.update(values)
+    return f"已從「{row.sheet}」第 {row.number} 列帶入 {len(values)} 個欄位。確認後可儲存草稿或提交審核。{other_sales}"
+
+
+@app.route("/edit/<int:i>", methods=["GET", "POST"])
 def edit(i):
- r=getreport(i) if i else None; d=json.loads(r['data']) if r else {'負責人員':session['user']}; editable=(not r or r['state'] in ['草稿','退回']) and (not r or r['owner']==session['user'])
- if request.method=='POST':
-  action=request.form.get('action'); state=r['state'] if r else '草稿'; comment=r['comment'] if r else ''; owner=r['owner'] if r else session['user']
-  if action in ['save','submit'] and editable:
-   d.update({k:request.form.get(k,'') for k in FIELDS if k!='負責人員'});state='待審核' if action=='submit' else '草稿'
-  elif action in ['approve','return'] and admin() and r and state=='待審核': state='已核准' if action=='approve' else '退回';comment=request.form.get('comment','')
-  elif action=='reopen' and r and r['owner']==session['user'] and state=='已核准': state='草稿'
-  else: abort(403)
-  data=json.dumps(d,ensure_ascii=False)
-  with db(write=True) as c:
-   if r:
-    revision = request.form.get('revision')
-    if revision != r['updated']:
-     abort(409, '這份報告已有更新。請重新載入後再儲存。')
-    result = c.execute(
-     'UPDATE reports SET data=?,state=?,comment=?,updated=? WHERE id=? AND updated=?',
-     (data, state, comment, now(), i, revision),
+    report = getreport(i) if i else None
+    data = json.loads(report["data"]) if report else {"負責人員": session["user"]}
+    editable = not report or (report["state"] in ("草稿", "退回") and report["owner"] == session["user"])
+    legacy_sales = data.get("業務", "")
+    error = ""
+    notice = ""
+    excel_choices = []
+    excel_token = ""
+    if request.method == "POST":
+        action = request.form.get("action")
+        state = report["state"] if report else "草稿"
+        comment = report["comment"] if report else ""
+        owner = report["owner"] if report else session["user"]
+        uploads = []
+        if action in ("save", "submit", "import_excel", "apply_excel") and editable:
+            data.update({key: request.form.get(key, "") for key in EXCEL_FIELDS})
+        if action in ("import_excel", "apply_excel") and editable:
+            revision = report["updated"] if report else None
+            if report and request.form.get("revision") != revision:
+                abort(409, "這份報告已有更新。請重新載入後再匯入。")
+            try:
+                if action == "import_excel":
+                    excel_choices = parse_excel(request.files.get("excel"), EXCEL_FIELDS)
+                    if len(excel_choices) == 1:
+                        notice = fill_excel_fields(data, excel_choices[0])
+                        excel_choices = []
+                    else:
+                        excel_token = remember_excel_preview(i, revision, excel_choices)
+                        notice = f"Excel 有 {len(excel_choices)} 筆可匯入的資料。請選擇要帶入的一筆。"
+                else:
+                    excel_token = request.form.get("excel_token", "")
+                    excel_choices = read_excel_preview(i, revision, excel_token)
+                    row_id = request.form.get("excel_row", "")
+                    if not row_id.isascii() or not row_id.isdecimal() or len(row_id) > 4 or int(row_id) >= len(excel_choices):
+                        raise ExcelImportError("請選擇要帶入的資料列。")
+                    notice = fill_excel_fields(data, excel_choices[int(row_id)])
+                    EXCEL_PREVIEWS.pop(excel_token, None)
+                    excel_choices = []
+            except ExcelImportError as problem:
+                error = str(problem)
+        elif action in ("save", "submit") and editable:
+            for field in REMOVED_FIELDS:
+                data.pop(field, None)
+            try:
+                if data["業務"] not in SALES and data["業務"] not in ("", legacy_sales):
+                    raise AttachmentError("請從下拉選單選擇業務。")
+                uploads = pending_attachments(data)
+            except AttachmentError as problem:
+                error = str(problem)
+            state = "待審核" if action == "submit" else "草稿"
+        elif action in ("approve", "return") and admin() and report and state == "待審核":
+            state = "已核准" if action == "approve" else "退回"
+            comment = request.form.get("comment", "")
+        elif action == "reopen" and report and owner == session["user"] and state == "已核准":
+            state = "草稿"
+        else:
+            abort(403)
+        if not error and action not in ("import_excel", "apply_excel"):
+            report_id = apply_report_change(i, report, data, state, comment, owner, uploads)
+            return redirect(url_for("edit", i=report_id))
+
+    with db() as connection:
+        history = connection.execute("SELECT * FROM history WHERE report=? ORDER BY id DESC", (i,)).fetchall()
+        types = connection.execute("SELECT value FROM settings WHERE key='types'").fetchone()
+    history = [
+        (entry, json.dumps({key: value for key, value in report_values(json.loads(entry["data"])).items() if value}, ensure_ascii=False, indent=2))
+        for entry in history
+    ]
+    attachments = data.get("_attachments", [])
+    return page(
+        EDIT_TEMPLATE, i=i, r=report, d=data, fields=EDIT_FIELDS, editable=editable,
+        admin=admin(), hist=history, types=json.loads(types[0]) if types else [],
+        sales=SALES, legacy_sales=legacy_sales, error=error, mib=MIB,
+        images=[item for item in attachments if item["kind"] == "image"],
+        notice=notice, excel_choices=excel_choices, excel_token=excel_token,
+    ), (400 if error else 200)
+
+
+@app.get("/reports/<int:report_id>/attachments/<attachment_id>")
+def report_attachment(report_id, attachment_id):
+    report = getreport(report_id)
+    attachments = json.loads(report["data"]).get("_attachments", [])
+    item = next((item for item in attachments if item["id"] == attachment_id), None)
+    if not item:
+        abort(404)
+    try:
+        content = store.read_attachment(item["file"])
+    except FileNotFoundError:
+        abort(404)
+    return send_file(
+        io.BytesIO(content), mimetype=item["mime"], download_name=item["name"],
+        as_attachment=item["kind"] != "image",
     )
-    if result.rowcount != 1:
-     abort(409, '這份報告已有更新。請重新載入後再儲存。')
-   else: i=c.execute('INSERT INTO reports(owner,data,state,comment,source,updated) VALUES (?,?,?,?,?,?)',(owner,data,state,comment,'網頁新增',now())).lastrowid
-   c.execute('INSERT INTO history(report,actor,stamp,data,state,comment) VALUES (?,?,?,?,?,?)',(i,session['user'],now(),data,state,comment))
-  return redirect('/edit/'+str(i))
- with db() as c: hist=c.execute('SELECT * FROM history WHERE report=? ORDER BY id DESC',(i,)).fetchall(); types=c.execute("SELECT value FROM settings WHERE key='types'").fetchone()
- return page('''<section><h2>工作報告 {{i or '新增'}}</h2><p>{{r.state if r else '草稿'}}　{{r.source if r else ''}}　{{r.comment if r else ''}}</p><form method="post">'''+TOKEN+'''{% if r %}<input type="hidden" name="revision" value="{{r.updated}}">{% endif %}<div class="grid">{% for k in fields %}<label {% if k in ['專案內容','進度說明','備註'] %}style="grid-column:1/-1"{% endif %}>{{k}}{% if k in ['專案內容','進度說明','備註'] %}<textarea name="{{k}}" {% if not editable %}readonly{% endif %}>{{d.get(k,'')}}</textarea>{% else %}<input name="{{k}}" value="{{d.get(k,'')}}" {% if k=='客戶類型' %}list="types"{% endif %} {% if not editable or k=='負責人員' %}readonly{% endif %}>{% endif %}</label>{% endfor %}</div><datalist id="types">{% for t in types %}<option value="{{t}}">{% endfor %}</datalist>{% if editable %}<button name="action" value="save">儲存草稿</button> <button name="action" value="submit">提交審核</button>{% endif %}{% if admin and r and r.state=='待審核' %}<label>主管意見<textarea name="comment"></textarea></label><button name="action" value="approve">核准</button> <button name="action" value="return">退回</button>{% endif %}{% if r and r.owner==session.user and r.state=='已核准' %}<button name="action" value="reopen">重新開啟更新</button>{% endif %}</form></section><section><h3>歷史紀錄</h3>{% for h in hist %}<details><summary>{{h.stamp}}　{{h.actor}}　{{h.state}}　{{h.comment}}</summary><pre style="white-space:pre-wrap">{{h.data}}</pre></details>{% endfor %}</section>''',i=i,r=r,d=d,fields=FIELDS,editable=editable,admin=admin(),hist=hist,types=json.loads(types[0]) if types else [])
+
+
 def append_literal(sheet, values):
     sheet.append(values)
     for cell in sheet[sheet.max_row]:
@@ -280,14 +702,14 @@ def manager_sheets(workbook, reports):
         append_literal(customers, [name, count])
 
     analysis = workbook.create_sheet("客戶分析")
-    analysis.append(["客戶名稱", "客戶類型", "市場", "執行狀態", "報告數"])
-    dimensions = ["客戶名稱", "客戶類型", "市場", "執行狀態"]
+    analysis.append(["客戶名稱", "客戶類型", "執行狀態", "報告數"])
+    dimensions = ["客戶名稱", "客戶類型", "執行狀態"]
     groups = Counter(tuple(data.get(k, "").strip() for k in dimensions) for _, data in reports)
     for key, count in sorted(groups.items()):
         append_literal(analysis, [*key, count])
 
     sales = workbook.create_sheet("業績對應")
-    columns = ["客戶編號", "客戶名稱", "專案編號", "專案名稱", "產品料號"]
+    columns = ["客戶名稱", "專案名稱"]
     sales.append(["系統編號", *columns])
     for row, data in reports:
         append_literal(sales, [row["id"], *(data.get(k, "") for k in columns)])

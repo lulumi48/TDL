@@ -9,6 +9,8 @@ import tempfile
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import RLock
+from urllib.parse import urlsplit
+from uuid import uuid4
 
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import AuthorizedSession
@@ -19,6 +21,7 @@ DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 DRIVE_API = "https://www.googleapis.com/drive/v3/files"
 UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
 SQLITE_MIME = "application/vnd.sqlite3"
+FOLDER_MIME = "application/vnd.google-apps.folder"
 
 
 class StorageUnavailable(RuntimeError):
@@ -38,6 +41,7 @@ class Database:
         self.http = AuthorizedSession(credentials) if credentials else None
         self.lock = RLock()
         self.reload_required = bool(file_id)
+        self.attachment_folder = None
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     @classmethod
@@ -87,6 +91,98 @@ class Database:
         staging.replace(self.path)
         self.reload_required = False
 
+    def attachments_folder(self):
+        if self.attachment_folder:
+            return self.attachment_folder
+        query = (
+            f"trashed = false and mimeType = '{FOLDER_MIME}' and "
+            f"appProperties has {{ key='tdlAttachmentDatabase' and value='{self.file_id}' }}"
+        )
+        response = self.http.get(
+            DRIVE_API,
+            params={"q": query, "fields": "files(id)", "pageSize": 1},
+            timeout=(8, 20),
+        )
+        response.raise_for_status()
+        folders = response.json()["files"]
+        if folders:
+            self.attachment_folder = folders[0]["id"]
+        else:
+            response = self.http.post(
+                DRIVE_API,
+                params={"fields": "id"},
+                json={
+                    "name": "TDL 報告圖片",
+                    "mimeType": FOLDER_MIME,
+                    "appProperties": {"tdlAttachmentDatabase": self.file_id},
+                },
+                timeout=(8, 20),
+            )
+            response.raise_for_status()
+            self.attachment_folder = response.json()["id"]
+        return self.attachment_folder
+
+    def save_attachment(self, name, mime_type, content):
+        if not self.file_id:
+            directory = self.path.parent / "attachments"
+            directory.mkdir(mode=0o700, exist_ok=True)
+            file_id = uuid4().hex
+            path = directory / file_id
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
+                file.write(content)
+            return file_id
+
+        try:
+            info = {"name": name, "mimeType": mime_type, "parents": [self.attachments_folder()]}
+            session = self.http.post(
+                UPLOAD_API,
+                params={"uploadType": "resumable", "fields": "id"},
+                json=info,
+                headers={
+                    "X-Upload-Content-Type": mime_type,
+                    "X-Upload-Content-Length": str(len(content)),
+                },
+                timeout=(8, 20),
+            )
+            session.raise_for_status()
+            upload_url = session.headers.get("Location", "")
+            origin = urlsplit(upload_url)
+            if origin.scheme != "https" or origin.netloc != "www.googleapis.com":
+                raise StorageUnavailable("Invalid Google Drive upload session.")
+            response = self.http.put(
+                upload_url, data=content, headers={"Content-Type": mime_type},
+                timeout=(8, 35),
+            )
+            response.raise_for_status()
+            return response.json()["id"]
+        except (RequestException, GoogleAuthError):
+            raise StorageUnavailable("Could not upload a report attachment to Google Drive.") from None
+
+    def read_attachment(self, file_id):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", file_id):
+            raise FileNotFoundError(file_id)
+        if not self.file_id:
+            return (self.path.parent / "attachments" / file_id).read_bytes()
+        try:
+            response = self.http.get(
+                f"{DRIVE_API}/{file_id}", params={"alt": "media"}, timeout=(8, 25)
+            )
+            if response.status_code in (404, 410):
+                raise FileNotFoundError(file_id)
+            response.raise_for_status()
+            return response.content
+        except (RequestException, GoogleAuthError):
+            raise StorageUnavailable("Could not read a report attachment from Google Drive.") from None
+
+    def discard_attachment(self, file_id):
+        if not self.file_id:
+            (self.path.parent / "attachments" / file_id).unlink(missing_ok=True)
+            return
+        response = self.http.patch(
+            f"{DRIVE_API}/{file_id}", json={"trashed": True}, timeout=(8, 15)
+        )
+        response.raise_for_status()
+
     @contextmanager
     def transaction(self, write=False):
         with self.lock:
@@ -99,7 +195,7 @@ class Database:
 
             with tempfile.TemporaryDirectory(dir=self.path.parent) as temp:
                 staging = Path(temp) / "database.sqlite"
-                if self.reload_required:
+                if self.reload_required or write:
                     try:
                         self._restore(staging)
                     except (RequestException, GoogleAuthError, sqlite3.DatabaseError, OSError):
