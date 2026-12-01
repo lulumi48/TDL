@@ -83,7 +83,8 @@ IMAGE_TYPES = {
 EXCEL_PREVIEWS = OrderedDict()
 EXCEL_PREVIEW_AGE = 15 * 60
 EXCEL_PREVIEW_COUNT = 8
-REVIEW_STATES = ('草稿', '待審核', '已核准', '退回')
+REPORT_STATES = ("草稿", "完成")
+LEGACY_REPORT_STATES = {"待審核": "完成", "已核准": "完成", "退回": "草稿"}
 FAILED_LOGINS = OrderedDict()
 PASSWORD_HASH_METHOD = "pbkdf2:sha256:1000000"
 
@@ -126,6 +127,39 @@ def calendar_date(value):
         return datetime.date(year, month, day)
     except ValueError:
         return None
+
+
+def report_state(state):
+    normalized = LEGACY_REPORT_STATES.get(state, state)
+    return normalized if normalized in REPORT_STATES else "草稿"
+
+
+def month_range(monthly=False):
+    start = request.args.get("from_month", "")
+    end = request.args.get("to_month", "")
+    for value in (start, end):
+        if value and (not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", value) or value.startswith("0000-")):
+            raise ValueError("請選擇有效的月份。")
+    if start and end and start > end:
+        raise ValueError("起始月份不能晚於結束月份。")
+    if monthly:
+        current = datetime.datetime.now(TAIPEI).strftime("%Y-%m")
+        return start or end or current, end or start or current
+    return start, end
+
+
+def report_month(report, data):
+    for field in ("更新日期", OPENING_DATE):
+        date = calendar_date(data.get(field, ""))
+        if date:
+            return date.isoformat()[:7]
+    try:
+        updated = datetime.datetime.fromisoformat(report["updated"].replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return ""
+    if updated.tzinfo:
+        updated = updated.astimezone(TAIPEI)
+    return updated.date().isoformat()[:7]
 
 
 def init(source):
@@ -329,15 +363,22 @@ def accessible_reports():
     return [(row, report_values(json.loads(row["data"]))) for row in results]
 
 
-def filter_reports(visible):
+def filter_reports(visible, months=("", "")):
     keyword = request.args.get("q", "")
     owner = request.args.get("owner", "")
     state = request.args.get("state", "")
+    state = LEGACY_REPORT_STATES.get(state, state)
+    start, end = months
     reports = []
     for row, data in visible:
         personnel = (row["owner"], row["owner_display"])
-        if (matches(owner, personnel) and matches(state, (row["state"],)) and
-                matches(keyword, (*personnel, row["state"], row["comment"], *data.values()))):
+        status = report_state(row["state"])
+        if start or end:
+            month = report_month(row, data)
+            if not month or (start and month < start) or (end and month > end):
+                continue
+        if (matches(owner, personnel) and matches(state, (status,)) and
+                matches(keyword, (*personnel, status, *data.values()))):
             reports.append((row, data))
     return reports
 
@@ -397,21 +438,30 @@ HOME_TEMPLATE = """
   {% for k,v in counts.items() %}<div class="stat">{{k}}<br><b>{{v}}</b></div>{% endfor %}
 </div>
 <section>
+  {% if month_error %}<p role="alert">{{month_error}}</p>{% endif %}
   <form>
     <div class="grid">
       <label>關鍵字<input name="q" value="{{request.args.get('q','')}}"></label>
       {% if admin %}<label>人員帳號或姓名<input name="owner" value="{{request.args.get('owner','')}}"></label>{% endif %}
-      <label>審核狀態
+      <label>報告狀態
         <select name="state">
           <option value="">全部</option>
-          {% for state in counts %}<option {% if request.args.get('state')==state %}selected{% endif %}>{{state}}</option>{% endfor %}
+          {% for state in counts %}<option {% if filter_state==state %}selected{% endif %}>{{state}}</option>{% endfor %}
         </select>
       </label>
+      {% if admin %}
+        <label>起始月份<input type="month" name="from_month" value="{{request.args.get('from_month','')}}" aria-describedby="report-month-note"></label>
+        <label>結束月份<input type="month" name="to_month" value="{{request.args.get('to_month','')}}" aria-describedby="report-month-note"></label>
+      {% endif %}
     </div>
+    {% if admin %}
+      <p id="report-month-note" class="muted">月份以報告的更新日期為準，未填時依序採用開案日期和系統更新時間。產生月報時，兩欄留空會使用本月。</p>
+    {% endif %}
     <button>搜尋</button>
     <a class="btn" href="{{url_for('edit', i=0)}}">新增報告</a>
     <a class="btn" href="{{url_for('edit', i=0, _anchor='excel-import')}}">匯入 Excel</a>
-    <a class="btn" href="{{url_for('export', q=request.args.get('q',''), owner=request.args.get('owner',''), state=request.args.get('state',''))}}">匯出 Excel</a>
+    <a class="btn" href="{{url_for('export', **export_filters)}}">匯出 Excel</a>
+    {% if admin %}<button type="submit" formaction="{{url_for('monthly_report')}}">產生月報（Excel）</button>{% endif %}
   </form>
 </section>
 {% if admin %}
@@ -429,11 +479,11 @@ HOME_TEMPLATE = """
 <section style="overflow:auto">
   <p>共 {{rr|length}} 筆</p>
   <table>
-    <thead><tr><th>人員</th><th>客戶</th><th>專案</th><th>執行狀態</th><th>審核</th><th>操作</th></tr></thead>
+    <thead><tr><th>人員</th><th>客戶</th><th>專案</th><th>執行狀態</th><th>報告狀態</th>{% if admin %}<th>報告月份</th>{% endif %}<th>操作</th></tr></thead>
     <tbody>
       {% for r,d in rr %}
         <tr><td>{{r.owner}}</td><td>{{d['客戶名稱']}}</td><td>{{d['專案名稱'] or d['專案內容']|truncate(65)}}</td>
-        <td>{{d['執行狀態']}}</td><td>{{r.state}}</td><td><a href="{{url_for('edit', i=r.id)}}">查看／編輯</a></td></tr>
+        <td>{{d['執行狀態']}}</td><td>{{report_state(r.state)}}</td>{% if admin %}<td>{{report_month(r,d)}}</td>{% endif %}<td><a href="{{url_for('edit', i=r.id)}}">查看／編輯</a></td></tr>
       {% endfor %}
     </tbody>
   </table>
@@ -444,13 +494,25 @@ HOME_TEMPLATE = """
 @app.get("/")
 def home():
     accessible = accessible_reports()
-    reports = filter_reports(accessible)
-    counts = {state: sum(row["state"] == state for row, _ in reports) for state in REVIEW_STATES}
+    manager = admin()
+    month_error = ""
+    months = ("", "")
+    if manager:
+        try:
+            months = month_range()
+        except ValueError as error:
+            month_error = str(error)
+    reports = filter_reports(accessible, months)
+    counts = {state: sum(report_state(row["state"]) == state for row, _ in reports) for state in REPORT_STATES}
+    export_keys = ("q", "owner", "state", "from_month", "to_month") if manager else ("q", "state")
     return page(
-        HOME_TEMPLATE, rr=reports, counts=counts, admin=admin(),
-        customers=customer_statistics(reports) if admin() else None,
+        HOME_TEMPLATE, rr=reports, counts=counts, admin=manager,
+        customers=customer_statistics(reports) if manager else None,
+        report_state=report_state, report_month=report_month, month_error=month_error,
+        filter_state=LEGACY_REPORT_STATES.get(request.args.get("state"), request.args.get("state")),
+        export_filters={key: request.args[key] for key in export_keys if request.args.get(key)},
         follow_ups=next_follow_ups(accessible, datetime.datetime.now(TAIPEI).date()),
-    )
+    ), (400 if month_error else 200)
 
 
 class ReportInputError(ValueError):
@@ -554,7 +616,7 @@ EDIT_TEMPLATE = """
 </style>
 <section>
   <h2>工作報告 {{i or '新增'}}</h2>
-  <p>{{r.state if r else '草稿'}}　{{r.source if r else ''}}　{{r.comment if r else ''}}</p>
+  <p>{{current_state}}　{{r.source if r else ''}}</p>
   {% if error %}<p role="alert">{{error}}</p>{% endif %}
   {% if notice %}<p role="status">{{notice}}</p>{% endif %}
   <form method="post" enctype="multipart/form-data">
@@ -611,7 +673,7 @@ EDIT_TEMPLATE = """
     </div>
     {% if editable %}
       <button name="action" value="save">儲存草稿</button>
-      <button name="action" value="submit">提交審核</button>
+      <button name="action" value="submit">提交報告</button>
       <div id="excel-import" class="uploads">
         <h3>匯入既有 Excel 報告</h3>
         {% if excel_choices %}
@@ -629,17 +691,12 @@ EDIT_TEMPLATE = """
         <label>選擇 Excel 檔案
           <input name="excel" type="file" accept=".xlsx,.xlsm,.xls">
         </label>
-        <small>上限 12 MB。匯入會填入表單，確認後再儲存或送審。</small>
+        <small>上限 12 MB。匯入會填入表單，確認後再儲存草稿或提交報告。</small>
         <div><button name="action" value="import_excel">讀取 Excel 並帶入</button></div>
       </div>
     {% endif %}
-    {% if admin and r and r.state=='待審核' %}
-      <label>主管意見<textarea name="comment"></textarea></label>
-      <button name="action" value="approve">核准</button>
-      <button name="action" value="return">退回</button>
-    {% endif %}
-    {% if r and r.owner==session.user and r.state=='已核准' %}
-      <button name="action" value="reopen">重新開啟更新</button>
+    {% if r and r.owner==session.user and current_state=='完成' %}
+      <button name="action" value="reopen">轉回草稿</button>
     {% endif %}
   </form>
 </section>
@@ -647,7 +704,7 @@ EDIT_TEMPLATE = """
   <h3>歷史紀錄</h3>
   {% for h, fields in hist %}
     <details>
-      <summary>{{h.stamp}}　{{h.actor}}　{{h.state}}　{{h.comment}}</summary>
+      <summary>{{h.stamp}}　{{h.actor}}　{{report_state(h.state)}}</summary>
       <pre style="white-space:pre-wrap">{{fields}}</pre>
     </details>
   {% endfor %}
@@ -741,7 +798,7 @@ def fill_excel_fields(data, row):
             messages.append("Excel 的下階段追蹤日期無法辨識，請手動選擇日期。")
     data.update(values)
     notes = " ".join(messages)
-    return f"已從「{row.sheet}」第 {row.number} 列帶入 {len(values)} 個欄位。確認後可儲存草稿或提交審核。 {notes}".strip()
+    return f"已從「{row.sheet}」第 {row.number} 列帶入 {len(values)} 個欄位。確認後可儲存草稿或提交報告。 {notes}".strip()
 
 
 def validate_report_fields(data, original_options):
@@ -759,7 +816,8 @@ def validate_report_fields(data, original_options):
 def edit(i):
     report = getreport(i) if i else None
     data = json.loads(report["data"]) if report else {"負責人員": session["user"]}
-    editable = not report or (report["state"] in ("草稿", "退回") and report["owner"] == session["user"])
+    current_state = report_state(report["state"]) if report else "草稿"
+    editable = not report or (current_state == "草稿" and report["owner"] == session["user"])
     migrate_opening_date(data)
     original_options = {field: data.get(field, "") for field in DROPDOWNS}
     error = ""
@@ -768,7 +826,7 @@ def edit(i):
     excel_token = ""
     if request.method == "POST":
         action = request.form.get("action")
-        state = report["state"] if report else "草稿"
+        state = current_state
         comment = report["comment"] if report else ""
         owner = report["owner"] if report else session["user"]
         uploads = []
@@ -808,11 +866,8 @@ def edit(i):
                 uploads = pending_attachments(data)
             except ReportInputError as problem:
                 error = str(problem)
-            state = "待審核" if action == "submit" else "草稿"
-        elif action in ("approve", "return") and admin() and report and state == "待審核":
-            state = "已核准" if action == "approve" else "退回"
-            comment = request.form.get("comment", "")
-        elif action == "reopen" and report and owner == session["user"] and state == "已核准":
+            state = "完成" if action == "submit" else "草稿"
+        elif action == "reopen" and report and owner == session["user"] and state == "完成":
             state = "草稿"
         else:
             abort(403)
@@ -830,7 +885,8 @@ def edit(i):
     attachments = data.get("_attachments", [])
     return page(
         EDIT_TEMPLATE, i=i, r=report, d=data, fields=EDIT_FIELDS, editable=editable,
-        admin=admin(), hist=history, types=json.loads(types[0]) if types else [],
+        current_state=current_state, report_state=report_state, hist=history,
+        types=json.loads(types[0]) if types else [],
         dropdowns=DROPDOWNS, original_options=original_options, follow_up_field=FOLLOW_UP_DATE,
         error=error, mib=MIB,
         images=[item for item in attachments if item["kind"] == "image"],
@@ -882,33 +938,36 @@ def manager_sheets(workbook, reports):
         append_literal(sales, [row["id"], *(data.get(k, "") for k in columns)])
 
 
-@app.get('/export')
-def export():
-    reports = filter_reports(accessible_reports())
-    workbook = openpyxl.Workbook()
-    summary = workbook.active
-    summary.title = "匯總"
+def write_report_sheets(workbook, reports, summary=None, monthly=False):
+    headers = ["系統編號", "帳號", *FIELDS, "報告狀態", "來源", "系統更新時間"]
+    if monthly:
+        headers.insert(2, "報告月份")
+    if summary is not None:
+        summary.append(headers)
     personnel = {}
-    headers = ["系統編號", "帳號", *FIELDS, "審核狀態", "主管意見", "來源", "系統更新時間"]
-    summary.append(headers)
-
     for report, data in reports:
         owner = report["owner"]
         if owner not in personnel:
-            # A collision with a reserved sheet name gets a unique Excel title.
-            personnel[owner] = workbook.create_sheet(owner)
+            title = re.sub(r"[\\\\/*?:\\[\\]]", "_", owner)[:28].strip("'") or "使用者"
+            personnel[owner] = workbook.create_sheet(title)
             personnel[owner].append(headers)
         values = [
-            report["id"], owner, *(data.get(k, "") for k in FIELDS),
-            report["state"], report["comment"], report["source"], report["updated"],
+            report["id"], owner, *(data.get(key, "") for key in FIELDS),
+            report_state(report["state"]), report["source"], report["updated"],
         ]
-        append_literal(summary, values)
+        if monthly:
+            values.insert(2, report_month(report, data))
+        if summary is not None:
+            append_literal(summary, values)
         append_literal(personnel[owner], values)
-    if admin():
-        manager_sheets(workbook, reports)
+    if monthly and not personnel:
+        workbook.create_sheet("無符合資料").append(headers)
+    return list(personnel.values())
 
+
+def send_workbook(workbook, filename, report_sheets):
     for sheet in workbook:
-        sheet.freeze_panes = "C2" if sheet is summary or sheet in personnel.values() else "A2"
+        sheet.freeze_panes = "C2" if sheet in report_sheets else "A2"
         sheet.auto_filter.ref = sheet.dimensions
         for cell in sheet[1]:
             cell.font = openpyxl.styles.Font(bold=True, color="FFFFFF")
@@ -920,7 +979,39 @@ def export():
     result = io.BytesIO()
     workbook.save(result)
     result.seek(0)
-    return send_file(result, download_name="RD_reports.xlsx", as_attachment=True)
+    return send_file(result, download_name=filename, as_attachment=True)
+
+
+@app.get("/export")
+def export():
+    try:
+        months = month_range() if admin() else ("", "")
+    except ValueError as error:
+        abort(400, str(error))
+    reports = filter_reports(accessible_reports(), months)
+    workbook = openpyxl.Workbook()
+    summary = workbook.active
+    summary.title = "匯總"
+    sheets = write_report_sheets(workbook, reports, summary=summary)
+    if admin():
+        manager_sheets(workbook, reports)
+    return send_workbook(workbook, "RD_reports.xlsx", [summary, *sheets])
+
+
+@app.get("/monthly-report")
+def monthly_report():
+    if not admin():
+        abort(403)
+    try:
+        start, end = month_range(monthly=True)
+    except ValueError as error:
+        abort(400, str(error))
+    reports = filter_reports(accessible_reports(), (start, end))
+    workbook = openpyxl.Workbook()
+    workbook.remove(workbook.active)
+    sheets = write_report_sheets(workbook, reports, monthly=True)
+    period = start if start == end else f"{start}_{end}"
+    return send_workbook(workbook, f"TDL_月報_{period}.xlsx", sheets)
 
 
 if __name__ == "__main__":
