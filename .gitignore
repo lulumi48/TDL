@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+.DS_Store
+.env
+.env.*
+*.sqlite*
+*.db
+*.xlsx
+*.xlsm
+*.zip
+client_secret*.json
+credentials*.json
+初始帳密.txt
+data/
