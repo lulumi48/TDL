@@ -66,7 +66,7 @@ SALES = tuple(dict.fromkeys(name.strip() for name in os.environ.get("TDL_SALES",
 if PRODUCTION and not SALES:
     raise RuntimeError("Set TDL_SALES to the comma-separated sales roster.")
 DROPDOWNS = {
-    "專案類別": ("FAE", "研發", "PM"),
+    "專案類別": ("FAE", "研發", "PM", "FAE/客訴"),
     "業務": SALES,
     "客戶狀態": ("未導入", "已導入", "送樣中", "已量產"),
     "執行狀態": ("已完成", "未完成", "暫停開發"),
