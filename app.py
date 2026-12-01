@@ -11,6 +11,7 @@ import unicodedata
 from collections import Counter, OrderedDict
 from pathlib import Path
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import click
 import openpyxl
@@ -48,13 +49,29 @@ DATA_DIR = (
 )
 store = Database.from_environment(DATA_DIR / "rd.sqlite", PRODUCTION)
 db = store.transaction
-FIELDS = ['Item','專案類別','負責人員','業務','研發或PM','客戶名稱','客戶狀態','客戶類型','專案名稱','專案內容','進度說明','執行狀態','工程','工程負責','日期','更新日期','預計結案日期','圖','備註']
-REMOVED_FIELDS = {"市場", "統計專案數", "客戶編號", "專案編號", "產品料號"}
+FIELDS = [
+    "專案類別", "負責人員", "業務", "客戶名稱", "客戶狀態", "客戶類型",
+    "專案名稱", "專案內容", "進度說明", "執行狀態", "工程", "工程負責",
+    "開案日期", "更新日期", "預計結案日期", "下階段追蹤日期", "圖", "備註",
+]
+REMOVED_FIELDS = {
+    "市場", "統計專案數", "客戶編號", "專案編號", "產品料號", "Item", "研發或PM", "研發或 PM"
+}
+OPENING_DATE = "開案日期"
+FOLLOW_UP_DATE = "下階段追蹤日期"
+TAIPEI = ZoneInfo("Asia/Taipei")
 EDIT_FIELDS = [field for field in FIELDS if field != "圖"]
 EXCEL_FIELDS = [field for field in EDIT_FIELDS if field != "負責人員"]
 SALES = tuple(dict.fromkeys(name.strip() for name in os.environ.get("TDL_SALES", "").split(",") if name.strip()))
 if PRODUCTION and not SALES:
     raise RuntimeError("Set TDL_SALES to the comma-separated sales roster.")
+DROPDOWNS = {
+    "專案類別": ("FAE", "研發", "PM"),
+    "業務": SALES,
+    "客戶狀態": ("未導入", "已導入", "送樣中", "已量產"),
+    "執行狀態": ("已完成", "未完成", "暫停開發"),
+    "工程": ("蘇州廠", "東莞廠", "台北廠"),
+}
 MIB = 1024 ** 2
 UPLOAD_FIELDS = (
     ("images", "image", "圖片", 5, 8 * MIB),
@@ -87,6 +104,28 @@ SCHEMA = (
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
+
+
+def migrate_opening_date(data):
+    if "日期" in data:
+        data.setdefault(OPENING_DATE, data.pop("日期"))
+
+
+def calendar_date(value):
+    text = unicodedata.normalize("NFKC", value or "").strip()
+    parts = re.fullmatch(
+        r"(?:民國\s*)?(\d{2,4})[./年-](\d{1,2})[./月-](\d{1,2})日?(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?",
+        text,
+    )
+    if not parts:
+        return None
+    year, month, day = map(int, parts.groups())
+    if len(parts[1]) < 4:
+        year += 1911
+    try:
+        return datetime.date(year, month, day)
+    except ValueError:
+        return None
 
 
 def init(source):
@@ -136,6 +175,7 @@ def init(source):
                     for col, header in headers.items():
                         value = raw[header] if raw[header] is not None else merged.get((row, col))
                         data[header] = "" if value is None else str(value)
+                    migrate_opening_date(data)
                     data["負責人員"] = data.get("負責人員") or username
                     conn.execute(
                         "INSERT INTO reports(owner,data,state,comment,source,updated) VALUES (?,?,?,?,?,?)",
@@ -262,6 +302,7 @@ def password():
  return page('<section><h2>修改密碼</h2><form method="post">'+TOKEN+'<label>原密碼<input type="password" name="old" required></label><label>新密碼（至少12字元）<input type="password" name="new" required></label><button>更新</button></form>{{msg}}</section>',msg=msg)
 def report_values(data):
     values = {key: data.get(key, "") for key in FIELDS}
+    values[OPENING_DATE] = data.get(OPENING_DATE, data.get("日期", ""))
     attachments = data.get("_attachments", [])
     pictures = [item["name"] for item in attachments if item["kind"] == "image"]
     values["圖"] = "\n".join(filter(None, [values["圖"], *pictures]))
@@ -277,7 +318,7 @@ def matches(query, values):
     return all(term in haystack for term in search_key(query).split())
 
 
-def rows():
+def accessible_reports():
     query = "SELECT reports.*, users.display AS owner_display FROM reports LEFT JOIN users ON users.name=reports.owner"
     args = ()
     if not admin():
@@ -285,13 +326,15 @@ def rows():
         args = (session["user"],)
     with db() as connection:
         results = connection.execute(query + " ORDER BY reports.id DESC", args).fetchall()
+    return [(row, report_values(json.loads(row["data"]))) for row in results]
 
+
+def filter_reports(visible):
     keyword = request.args.get("q", "")
     owner = request.args.get("owner", "")
     state = request.args.get("state", "")
     reports = []
-    for row in results:
-        data = report_values(json.loads(row["data"]))
+    for row, data in visible:
         personnel = (row["owner"], row["owner_display"])
         if (matches(owner, personnel) and matches(state, (row["state"],)) and
                 matches(keyword, (*personnel, row["state"], row["comment"], *data.values()))):
@@ -308,11 +351,109 @@ def customer_statistics(reports):
     return counts
 
 
-@app.get('/')
+def next_follow_ups(reports, today):
+    upcoming = []
+    for report, data in reports:
+        due = calendar_date(data[FOLLOW_UP_DATE])
+        if due is None:
+            continue
+        if due < today:
+            status = "已逾期"
+        elif due == today:
+            status = "今天"
+        else:
+            status = "待追蹤"
+        upcoming.append((due, report, data, status))
+    return sorted(upcoming, key=lambda item: (item[0], item[1]["id"]))
+
+
+HOME_TEMPLATE = """
+<h1>{{'部門總覽' if admin else '個人工作報告'}}</h1>
+<section aria-labelledby="follow-up-title" style="overflow:auto">
+  <h2 id="follow-up-title">下階段追蹤日期</h2>
+  {% if follow_ups %}
+    <table>
+      <thead>
+        <tr><th scope="col">追蹤日期</th><th scope="col">提醒</th><th scope="col">專案</th><th scope="col">客戶</th>
+        {% if admin %}<th scope="col">負責人員</th>{% endif %}</tr>
+      </thead>
+      <tbody>
+      {% for due, report, data, status in follow_ups %}
+        <tr>
+          <td><time datetime="{{due.isoformat()}}">{{due.isoformat()}}</time></td>
+          <td>{% if status == '待追蹤' %}{{status}}{% else %}<strong>{{status}}</strong>{% endif %}</td>
+          <td><a href="{{url_for('edit', i=report.id)}}">{{data['專案名稱'] or data['專案內容']|truncate(65) or '工作報告 ' ~ report.id}}</a></td>
+          <td>{{data['客戶名稱']}}</td>
+          {% if admin %}<td>{{report.owner_display or report.owner}}</td>{% endif %}
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  {% else %}
+    <p>目前沒有設定下階段追蹤日期的專案。</p>
+  {% endif %}
+</section>
+<div class="grid">
+  {% for k,v in counts.items() %}<div class="stat">{{k}}<br><b>{{v}}</b></div>{% endfor %}
+</div>
+<section>
+  <form>
+    <div class="grid">
+      <label>關鍵字<input name="q" value="{{request.args.get('q','')}}"></label>
+      {% if admin %}<label>人員帳號或姓名<input name="owner" value="{{request.args.get('owner','')}}"></label>{% endif %}
+      <label>審核狀態
+        <select name="state">
+          <option value="">全部</option>
+          {% for state in counts %}<option {% if request.args.get('state')==state %}selected{% endif %}>{{state}}</option>{% endfor %}
+        </select>
+      </label>
+    </div>
+    <button>搜尋</button>
+    <a class="btn" href="{{url_for('edit', i=0)}}">新增報告</a>
+    <a class="btn" href="{{url_for('edit', i=0, _anchor='excel-import')}}">匯入 Excel</a>
+    <a class="btn" href="{{url_for('export', q=request.args.get('q',''), owner=request.args.get('owner',''), state=request.args.get('state',''))}}">匯出 Excel</a>
+  </form>
+</section>
+{% if admin %}
+  <section style="overflow:auto">
+    <h2>客戶統計</h2>
+    <p>目前篩選範圍內共有 {{customers|length}} 個客戶。</p>
+    {% if customers %}
+      <table>
+        <thead><tr><th>客戶</th><th>報告數</th></tr></thead>
+        <tbody>{% for customer, total in customers.most_common(10) %}<tr><td>{{customer}}</td><td>{{total}}</td></tr>{% endfor %}</tbody>
+      </table>
+    {% endif %}
+  </section>
+{% endif %}
+<section style="overflow:auto">
+  <p>共 {{rr|length}} 筆</p>
+  <table>
+    <thead><tr><th>人員</th><th>客戶</th><th>專案</th><th>執行狀態</th><th>審核</th><th>操作</th></tr></thead>
+    <tbody>
+      {% for r,d in rr %}
+        <tr><td>{{r.owner}}</td><td>{{d['客戶名稱']}}</td><td>{{d['專案名稱'] or d['專案內容']|truncate(65)}}</td>
+        <td>{{d['執行狀態']}}</td><td>{{r.state}}</td><td><a href="{{url_for('edit', i=r.id)}}">查看／編輯</a></td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+"""
+
+
+@app.get("/")
 def home():
- rr=rows(); counts={s:sum(r['state']==s for r,d in rr) for s in REVIEW_STATES}
- return page('''<h1>{{'部門總覽' if admin else '個人工作報告'}}</h1><div class="grid">{% for k,v in counts.items() %}<div class="stat">{{k}}<br><b>{{v}}</b></div>{% endfor %}</div><section><form><div class="grid"><label>關鍵字<input name="q" value="{{request.args.get('q','')}}"></label>{% if admin %}<label>人員帳號或姓名<input name="owner" value="{{request.args.get('owner','')}}"></label>{% endif %}<label>審核狀態<select name="state"><option value="">全部</option>{% for s in counts %}<option {% if request.args.get('state')==s %}selected{% endif %}>{{s}}</option>{% endfor %}</select></label></div><button>搜尋</button> <a class="btn" href="/edit/0">新增報告</a> <a class="btn" href="/edit/0#excel-import">匯入 Excel</a> <a class="btn" href="{{url_for('export', q=request.args.get('q',''), owner=request.args.get('owner',''), state=request.args.get('state',''))}}">匯出 Excel</a></form></section>{% if admin %}<section style="overflow:auto"><h2>客戶統計</h2><p>目前篩選範圍內共有 {{customers|length}} 位客戶。</p>{% if customers %}<table><thead><tr><th>客戶</th><th>報告數</th></tr></thead><tbody>{% for customer, total in customers.most_common(10) %}<tr><td>{{customer}}</td><td>{{total}}</td></tr>{% endfor %}</tbody></table>{% endif %}</section>{% endif %}<section style="overflow:auto"><p>共 {{rr|length}} 筆</p><table><tr><th>人員</th><th>客戶</th><th>專案</th><th>執行狀態</th><th>審核</th><th>操作</th></tr>{% for r,d in rr %}<tr><td>{{r.owner}}</td><td>{{d.get('客戶名稱','')}}</td><td>{{d.get('專案名稱') or d.get('專案內容','')|truncate(65)}}</td><td>{{d.get('執行狀態','')}}</td><td>{{r.state}}</td><td><a href="/edit/{{r.id}}">查看／編輯</a></td></tr>{% endfor %}</table></section>''',rr=rr,counts=counts,admin=admin(),customers=customer_statistics(rr) if admin() else None)
-class AttachmentError(ValueError):
+    accessible = accessible_reports()
+    reports = filter_reports(accessible)
+    counts = {state: sum(row["state"] == state for row, _ in reports) for state in REVIEW_STATES}
+    return page(
+        HOME_TEMPLATE, rr=reports, counts=counts, admin=admin(),
+        customers=customer_statistics(reports) if admin() else None,
+        follow_ups=next_follow_ups(accessible, datetime.datetime.now(TAIPEI).date()),
+    )
+
+
+class ReportInputError(ValueError):
     pass
 
 
@@ -325,11 +466,11 @@ def image_type(content):
     try:
         with Image.open(io.BytesIO(content), formats=list(IMAGE_TYPES)) as picture:
             if picture.width * picture.height > 24_000_000:
-                raise AttachmentError("圖片解析度過高，請縮小後再上傳。")
+                raise ReportInputError("圖片解析度過高，請縮小後再上傳。")
             mime, extension = IMAGE_TYPES[picture.format]
             picture.verify()
     except (OSError, SyntaxError, Image.DecompressionBombError) as error:
-        raise AttachmentError("圖片無法讀取。請上傳 JPG、PNG、WebP 或 GIF。") from error
+        raise ReportInputError("圖片無法讀取。請上傳 JPG、PNG、WebP 或 GIF。") from error
     return mime, extension
 
 
@@ -339,11 +480,11 @@ def pending_attachments(data):
         old_count = sum(item["kind"] == kind for item in data.get("_attachments", []))
         files = [file for file in request.files.getlist(field) if file.filename]
         if old_count + len(files) > limit:
-            raise AttachmentError(f"每份報告最多可有 {limit} 個{title}。")
+            raise ReportInputError(f"每份報告最多可有 {limit} 個{title}。")
         for file in files:
             content = file.stream.read(size + 1)
             if not content or len(content) > size:
-                raise AttachmentError(f"每個{title}須有內容且小於或等於 {size // MIB} MB。")
+                raise ReportInputError(f"每個{title}須有內容且小於或等於 {size // MIB} MB。")
             name = attachment_name(file.filename)
             stem, _ = os.path.splitext(name)
             mime, extension = image_type(content)
@@ -425,16 +566,20 @@ EDIT_TEMPLATE = """
         {{k}}
         {% if k in ['專案內容','進度說明','備註'] %}
           <textarea name="{{k}}" {% if not editable %}readonly{% endif %}>{{d.get(k,'')}}</textarea>
-        {% elif k == '業務' and editable %}
+        {% elif k in dropdowns and editable %}
+          {% set current = d.get(k, '') %}
+          {% set previous = original_options[k] %}
           <select name="{{k}}">
-            <option value="">請選擇業務</option>
-            {% if legacy_sales and legacy_sales not in sales %}
-              <option value="{{legacy_sales}}" {% if d.get(k)==legacy_sales %}selected{% endif %}>{{legacy_sales}}（既有）</option>
+            <option value="">請選擇{{k}}</option>
+            {% if previous and previous not in dropdowns[k] %}
+              <option value="{{previous}}" {% if current==previous %}selected{% endif %}>{{previous}}（既有）</option>
             {% endif %}
-            {% for person in sales %}
-              <option value="{{person}}" {% if d.get(k)==person %}selected{% endif %}>{{person}}</option>
+            {% for option in dropdowns[k] %}
+              <option value="{{option}}" {% if current==option %}selected{% endif %}>{{option}}</option>
             {% endfor %}
           </select>
+        {% elif k == follow_up_field and editable %}
+          <input name="{{k}}" type="date" value="{{d.get(k,'')}}">
         {% else %}
           <input name="{{k}}" value="{{d.get(k,'')}}" {% if k=='客戶類型' %}list="types"{% endif %} {% if not editable or k=='負責人員' %}readonly{% endif %}>
         {% endif %}
@@ -579,16 +724,35 @@ def read_excel_preview(report_id, revision, token):
 
 def fill_excel_fields(data, row):
     values = row.values.copy()
-    excel_sales = values.pop("業務", "")
-    other_sales = ""
-    if excel_sales:
-        person = next((person for person in SALES if search_key(person) == search_key(excel_sales)), None)
-        if person:
-            values["業務"] = person
+    messages = []
+    for field, options in DROPDOWNS.items():
+        supplied = values.pop(field, "")
+        if supplied:
+            match = next((option for option in options if search_key(option) == search_key(supplied)), None)
+            if match:
+                values[field] = match
+            elif supplied != data.get(field):
+                messages.append(f"Excel 的「{field}」不在選單中，請手動選擇。")
+    if FOLLOW_UP_DATE in values:
+        follow_up = calendar_date(values.pop(FOLLOW_UP_DATE))
+        if follow_up:
+            values[FOLLOW_UP_DATE] = follow_up.isoformat()
         else:
-            other_sales = " Excel 的業務不在目前名單中，請在下拉選單選擇。"
+            messages.append("Excel 的下階段追蹤日期無法辨識，請手動選擇日期。")
     data.update(values)
-    return f"已從「{row.sheet}」第 {row.number} 列帶入 {len(values)} 個欄位。確認後可儲存草稿或提交審核。{other_sales}"
+    notes = " ".join(messages)
+    return f"已從「{row.sheet}」第 {row.number} 列帶入 {len(values)} 個欄位。確認後可儲存草稿或提交審核。 {notes}".strip()
+
+
+def validate_report_fields(data, original_options):
+    for field, options in DROPDOWNS.items():
+        if data.get(field, "") not in ("", original_options[field], *options):
+            raise ReportInputError(f"請從下拉選單選擇{field}。")
+    if data.get(FOLLOW_UP_DATE):
+        follow_up = calendar_date(data[FOLLOW_UP_DATE])
+        if not follow_up:
+            raise ReportInputError("請選擇有效的下階段追蹤日期。")
+        data[FOLLOW_UP_DATE] = follow_up.isoformat()
 
 
 @app.route("/edit/<int:i>", methods=["GET", "POST"])
@@ -596,7 +760,8 @@ def edit(i):
     report = getreport(i) if i else None
     data = json.loads(report["data"]) if report else {"負責人員": session["user"]}
     editable = not report or (report["state"] in ("草稿", "退回") and report["owner"] == session["user"])
-    legacy_sales = data.get("業務", "")
+    migrate_opening_date(data)
+    original_options = {field: data.get(field, "") for field in DROPDOWNS}
     error = ""
     notice = ""
     excel_choices = []
@@ -608,7 +773,9 @@ def edit(i):
         owner = report["owner"] if report else session["user"]
         uploads = []
         if action in ("save", "submit", "import_excel", "apply_excel") and editable:
-            data.update({key: request.form.get(key, "") for key in EXCEL_FIELDS})
+            if OPENING_DATE not in request.form and "日期" in request.form:
+                data[OPENING_DATE] = request.form["日期"]
+            data.update({key: request.form[key] for key in EXCEL_FIELDS if key in request.form})
         if action in ("import_excel", "apply_excel") and editable:
             revision = report["updated"] if report else None
             if report and request.form.get("revision") != revision:
@@ -637,10 +804,9 @@ def edit(i):
             for field in REMOVED_FIELDS:
                 data.pop(field, None)
             try:
-                if data["業務"] not in SALES and data["業務"] not in ("", legacy_sales):
-                    raise AttachmentError("請從下拉選單選擇業務。")
+                validate_report_fields(data, original_options)
                 uploads = pending_attachments(data)
-            except AttachmentError as problem:
+            except ReportInputError as problem:
                 error = str(problem)
             state = "待審核" if action == "submit" else "草稿"
         elif action in ("approve", "return") and admin() and report and state == "待審核":
@@ -665,7 +831,8 @@ def edit(i):
     return page(
         EDIT_TEMPLATE, i=i, r=report, d=data, fields=EDIT_FIELDS, editable=editable,
         admin=admin(), hist=history, types=json.loads(types[0]) if types else [],
-        sales=SALES, legacy_sales=legacy_sales, error=error, mib=MIB,
+        dropdowns=DROPDOWNS, original_options=original_options, follow_up_field=FOLLOW_UP_DATE,
+        error=error, mib=MIB,
         images=[item for item in attachments if item["kind"] == "image"],
         notice=notice, excel_choices=excel_choices, excel_token=excel_token,
     ), (400 if error else 200)
@@ -717,7 +884,7 @@ def manager_sheets(workbook, reports):
 
 @app.get('/export')
 def export():
-    reports = rows()
+    reports = filter_reports(accessible_reports())
     workbook = openpyxl.Workbook()
     summary = workbook.active
     summary.title = "匯總"
