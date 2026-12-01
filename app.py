@@ -990,22 +990,26 @@ def write_report_table(sheet, reports, layout, monthly=False):
     sheet.row_dimensions[1].height = layout.row_dimensions[1].height
     sheet.freeze_panes = layout.freeze_panes or "A2"
 
-    body_samples = []
-    widths = []
+    body_columns = []
     for header in sheet[1]:
         label = header.value
         sample_col = columns.get(label)
         export_style(header, layout.cell(1, sample_col or 1))
         fallback_col = columns["進度說明" if label in EXPORT_LONG_FIELDS else "專案名稱"]
-        body_samples.append(layout.cell(2, sample_col or fallback_col))
         width = (
             layout.column_dimensions[layout.cell(1, sample_col).column_letter].width
             if sample_col else EXPORT_WIDTHS.get(label, 20)
         )
         sheet.column_dimensions[header.column_letter].width = width
-        widths.append(width)
+        if reports:
+            body = sheet.cell(2, header.column)
+            export_style(body, layout.cell(2, sample_col or fallback_col))
+            if label in EXPORT_DATE_FIELDS:
+                body.number_format = "yyyy/mm/dd"
+            # All body cells in a column reuse a style already registered in this workbook.
+            body_columns.append((label, body._style, width, body.alignment.wrap_text, body.font.sz or 11))
 
-    for report, data in reports:
+    for row_number, (report, data) in enumerate(reports, 2):
         values = {
             **data, "系統編號": report["id"], "帳號": report["owner"],
             "報告狀態": report_state(report["state"]), "來源": report["source"],
@@ -1016,16 +1020,15 @@ def write_report_table(sheet, reports, layout, monthly=False):
         for label in EXPORT_DATE_FIELDS:
             raw = data.get(label, "")
             values[label] = calendar_date(raw) or raw
-        append_literal(sheet, [values.get(key, "") for key in headers])
         height = sheet.sheet_format.defaultRowHeight
-        for cell, sample, label, width in zip(sheet[sheet.max_row], body_samples, headers, widths):
-            export_style(cell, sample)
-            if label in EXPORT_DATE_FIELDS:
-                cell.number_format = "yyyy/mm/dd"
-            if isinstance(cell.value, str) and cell.alignment.wrap_text:
-                font_size = cell.font.sz or 11
-                height = max(height, wrapped_lines(cell.value, width, font_size) * (font_size + 4) + 4)
-        sheet.row_dimensions[sheet.max_row].height = min(409, height)
+        for index, (label, style, width, wrap, font_size) in enumerate(body_columns, 1):
+            cell = sheet.cell(row_number, index, values.get(label, ""))
+            cell._style = style
+            if isinstance(cell.value, str):
+                cell.data_type = "s"
+                if wrap:
+                    height = max(height, wrapped_lines(cell.value, width, font_size) * (font_size + 4) + 4)
+        sheet.row_dimensions[row_number].height = min(409, height)
     sheet.auto_filter.ref = sheet.dimensions
 
 
