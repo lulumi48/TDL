@@ -9,6 +9,9 @@ import tempfile
 import time
 import unicodedata
 from collections import Counter, OrderedDict
+from copy import copy
+from functools import cache
+from math import ceil
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -938,36 +941,126 @@ def manager_sheets(workbook, reports):
         append_literal(sales, [row["id"], *(data.get(k, "") for k in columns)])
 
 
-def write_report_sheets(workbook, reports, summary=None, monthly=False):
-    headers = ["系統編號", "帳號", *FIELDS, "報告狀態", "來源", "系統更新時間"]
+EXPORT_DATE_FIELDS = (OPENING_DATE, "更新日期", "預計結案日期", FOLLOW_UP_DATE)
+EXPORT_LONG_FIELDS = ("專案內容", "進度說明", "備註", "圖", "來源")
+EXPORT_WIDTHS = {"圖": 39.6, "備註": 24, "來源": 28, "系統更新時間": 35}
+
+
+@cache
+def export_layout():
+    template = openpyxl.load_workbook(ROOT / "report_layout.xltx")
+    # The numbered template tabs contain only styles. The deployment supplies the account order.
+    accounts = os.environ.get("TDL_EXPORT_PROFILE_ORDER", "").split(",")
+    profiles = {
+        account.strip().casefold(): sheet
+        for account, sheet in zip(accounts, template)
+        if account.strip()
+    }
+    return template, profiles
+
+
+def export_style(cell, sample):
+    cell.font = copy(sample.font)
+    cell.fill = copy(sample.fill)
+    cell.border = copy(sample.border)
+    cell.alignment = copy(sample.alignment)
+    cell.number_format = sample.number_format
+
+
+def wrapped_lines(text, width, font_size):
+    capacity = max(1, (width - 2) * 11 / font_size)
+    lines = 0
+    for line in text.split("\n"):
+        units = sum(2 if unicodedata.east_asian_width(char) in ("W", "F") else 1 for char in line)
+        lines += max(1, ceil(units / capacity))
+    return lines
+
+
+def write_report_table(sheet, reports, layout, monthly=False):
+    columns = {cell.value: cell.column for cell in layout[1]}
+    headers = list(columns)
+    headers.extend(field for field in FIELDS if field not in columns)
+    headers.extend(("系統編號", "帳號", "報告狀態", "來源", "系統更新時間"))
     if monthly:
-        headers.insert(2, "報告月份")
+        headers.append("報告月份")
+    sheet.append(headers)
+    sheet.sheet_view.zoomScale = layout.sheet_view.zoomScale
+    sheet.sheet_view.showGridLines = layout.sheet_view.showGridLines
+    sheet.sheet_format.defaultRowHeight = layout.sheet_format.defaultRowHeight
+    sheet.row_dimensions[1].height = layout.row_dimensions[1].height
+    sheet.freeze_panes = layout.freeze_panes or "A2"
+
+    body_samples = []
+    widths = []
+    for header in sheet[1]:
+        label = header.value
+        sample_col = columns.get(label)
+        export_style(header, layout.cell(1, sample_col or 1))
+        fallback_col = columns["進度說明" if label in EXPORT_LONG_FIELDS else "專案名稱"]
+        body_samples.append(layout.cell(2, sample_col or fallback_col))
+        width = (
+            layout.column_dimensions[layout.cell(1, sample_col).column_letter].width
+            if sample_col else EXPORT_WIDTHS.get(label, 20)
+        )
+        sheet.column_dimensions[header.column_letter].width = width
+        widths.append(width)
+
+    for report, data in reports:
+        values = {
+            **data, "系統編號": report["id"], "帳號": report["owner"],
+            "報告狀態": report_state(report["state"]), "來源": report["source"],
+            "系統更新時間": report["updated"],
+        }
+        if monthly:
+            values["報告月份"] = report_month(report, data)
+        for label in EXPORT_DATE_FIELDS:
+            raw = data.get(label, "")
+            values[label] = calendar_date(raw) or raw
+        append_literal(sheet, [values.get(key, "") for key in headers])
+        height = sheet.sheet_format.defaultRowHeight
+        for cell, sample, label, width in zip(sheet[sheet.max_row], body_samples, headers, widths):
+            export_style(cell, sample)
+            if label in EXPORT_DATE_FIELDS:
+                cell.number_format = "yyyy/mm/dd"
+            if isinstance(cell.value, str) and cell.alignment.wrap_text:
+                font_size = cell.font.sz or 11
+                height = max(height, wrapped_lines(cell.value, width, font_size) * (font_size + 4) + 4)
+        sheet.row_dimensions[sheet.max_row].height = min(409, height)
+    sheet.auto_filter.ref = sheet.dimensions
+
+
+def write_report_sheets(workbook, reports, summary=None, monthly=False):
+    template, profiles = export_layout()
+    workbook.loaded_theme = template.loaded_theme
+    default_layout = template["5"]
     if summary is not None:
-        summary.append(headers)
+        write_report_table(summary, reports, default_layout)
     personnel = {}
     for report, data in reports:
-        owner = report["owner"]
-        if owner not in personnel:
-            title = re.sub(r"[\\\\/*?:\\[\\]]", "_", owner)[:28].strip("'") or "使用者"
-            personnel[owner] = workbook.create_sheet(title)
-            personnel[owner].append(headers)
-        values = [
-            report["id"], owner, *(data.get(key, "") for key in FIELDS),
-            report_state(report["state"]), report["source"], report["updated"],
-        ]
-        if monthly:
-            values.insert(2, report_month(report, data))
-        if summary is not None:
-            append_literal(summary, values)
-        append_literal(personnel[owner], values)
-    if monthly and not personnel:
-        workbook.create_sheet("無符合資料").append(headers)
-    return list(personnel.values())
+        personnel.setdefault(report["owner"], []).append((report, data))
+    sheets = []
+    ordered_owners = sorted(
+        personnel, key=lambda owner: int(profiles[owner.casefold()].title) if owner.casefold() in profiles else 10,
+    )
+    for owner in ordered_owners:
+        rows = personnel[owner]
+        display = rows[0][0]["owner_display"] or owner
+        title = re.sub(r"[\\/*?:\[\]]", "_", display)[:28].strip("'") or "使用者"
+        sheet = workbook.create_sheet(title)
+        write_report_table(sheet, rows, profiles.get(owner.casefold(), default_layout), monthly)
+        sheets.append(sheet)
+    if monthly and not sheets:
+        sheet = workbook.create_sheet("無符合資料")
+        write_report_table(sheet, [], default_layout, monthly)
+        return [sheet]
+    return sheets
 
 
 def send_workbook(workbook, filename, report_sheets):
     for sheet in workbook:
-        sheet.freeze_panes = "C2" if sheet in report_sheets else "A2"
+        if sheet in report_sheets:
+            continue
+        sheet.freeze_panes = "A2"
         sheet.auto_filter.ref = sheet.dimensions
         for cell in sheet[1]:
             cell.font = openpyxl.styles.Font(bold=True, color="FFFFFF")
