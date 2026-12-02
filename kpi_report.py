@@ -3,24 +3,30 @@
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date
+from io import BytesIO
 from typing import Optional
+from zipfile import BadZipFile
 
+from lxml.etree import XMLSyntaxError
 from pptx import Presentation
 from pptx.dml.color import RGBColor
+from pptx.enum.shapes import PP_PLACEHOLDER
 from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
+from pptx.exc import PackageNotFoundError
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
 FONT = "Microsoft JhengHei"
-INK = "10283C"
-TEXT = "233A4B"
-MUTED = "4D6270"
-ACCENT = "087471"
+INK = "25292A"
+TEXT = "313638"
+MUTED = "555D5F"
+ACCENT = "A6371F"
 WHITE = "FFFFFF"
-PALE = "E9F3F2"
-STRIPE = "F4F7F9"
+PALE = "F8EEEB"
+STRIPE = "F4F4F4"
 EMPTY_VALUES = {"", "-", "--", "n/a", "na", "n.a.", "無", "未填"}
 STATUS_LABELS = {
     "完成": "已完成", "結案": "已完成", "已結案": "已完成",
@@ -32,6 +38,10 @@ PROJECT_LABELS = {
     "fae/客訴": "FAE/客訴", "fae客訴": "FAE/客訴", "客訴": "FAE/客訴",
 }
 IMPORTANT_LIMIT = 4
+
+
+class KpiTemplateError(ValueError):
+    pass
 
 
 def clean_text(value):
@@ -228,13 +238,31 @@ def data_table(slide, x, y, widths, row_heights, rows, size, number_columns=()):
             )
 
 
-def person_slide(deck, person, period, title):
-    slide = deck.slides.add_slide(deck.slide_layouts[6])
-    slide.background.fill.solid()
-    slide.background.fill.fore_color.rgb = RGBColor.from_string(WHITE)
-    text_box(slide, 0.65, 0.46, 8.8, 0.40, clip(clean_text(person), 58), 17, ACCENT, True)
-    text_box(slide, 9.30, 0.46, 3.37, 0.40, period, 15, MUTED, align=PP_ALIGN.RIGHT)
-    text_box(slide, 0.65, 0.87, 12.0, 0.67, title, 35, INK, True)
+def open_kpi_template(template):
+    try:
+        deck = Presentation(BytesIO(template))
+    except (BadZipFile, KeyError, OSError, PackageNotFoundError, ValueError, XMLSyntaxError) as error:
+        raise KpiTemplateError("無法讀取 TRIO PowerPoint 範本。") from error
+    sample = next((
+        slide for slide in deck.slides
+        if slide.slide_layout.name == "Blank" and slide.shapes.title is not None
+        and any(shape.placeholder_format.type == PP_PLACEHOLDER.FOOTER for shape in slide.placeholders)
+    ), None)
+    if sample is None or not (13.3 < deck.slide_width.inches < 13.4 and deck.slide_height.inches == 7.5):
+        raise KpiTemplateError("TRIO 範本缺少附有公司標頭及頁尾的內容版面。")
+    return deck, sample
+
+
+def person_slide(deck, sample, person, period, title):
+    slide = deck.slides.add_slide(sample.slide_layout)
+    for shape in list(slide.shapes):
+        slide.shapes._spTree.remove(shape._element)
+    # The sample's text placeholders have no slide-owned resources. Logo and header stay in the layout.
+    for placeholder in sample.placeholders:
+        slide.shapes._spTree.insert_element_before(deepcopy(placeholder._element), "p:extLst")
+    slide.shapes.title.text_frame.paragraphs[0].add_run().text = title
+    text_box(slide, 0.92, 1.08, 8.45, 0.40, clip(clean_text(person), 54), 17, ACCENT, True)
+    text_box(slide, 9.34, 1.08, 3.35, 0.40, period, 15, MUTED, align=PP_ALIGN.RIGHT)
     return slide
 
 
@@ -246,17 +274,17 @@ def distribution_rows(counter, max_rows=5):
     return rows or [("無資料", "")]
 
 
-def add_overview(deck, person, period, summary, cutoff):
-    slide = person_slide(deck, person, period, "工作概況")
+def add_overview(deck, sample, person, period, summary, cutoff):
+    slide = person_slide(deck, sample, person, period, "工作概況")
     metrics = (
         ("專案數", summary.project_count), ("客戶數", summary.customer_count),
         ("已完成專案", summary.completed), ("逾期追蹤", summary.overdue),
     )
     for index, (label, value) in enumerate(metrics):
-        x = 0.68 + index * 3.04
+        x = 0.92 + index * 3.00
         text_box(slide, x, 1.72, 2.78, 0.68, str(value), 39, INK, True)
         text_box(slide, x, 2.43, 2.78, 0.37, label, 16, MUTED)
-    text_box(slide, 0.68, 3.00, 12.0, 0.37, f"本期工作報告 {summary.report_count} 筆", 16, ACCENT, True)
+    text_box(slide, 0.92, 3.00, 11.77, 0.37, f"本期工作報告 {summary.report_count} 筆", 16, ACCENT, True)
     if not summary.project_count:
         return
     categories = (
@@ -265,22 +293,22 @@ def add_overview(deck, person, period, summary, cutoff):
     )
     for index, (label, unit, counts) in enumerate(categories):
         rows = [(label, unit), *distribution_rows(counts)]
-        data_table(slide, 0.65 + index * 3.05, 3.52, (2.08, 0.70), [0.45] + [0.43] * (len(rows) - 1), rows, 14, (1,))
+        data_table(slide, 0.92 + index * 3.00, 3.52, (2.07, 0.70), [0.45] + [0.43] * (len(rows) - 1), rows, 14, (1,))
     slide.notes_slide.notes_text_frame.text = "\n\n".join(
         "\n".join([label, *(f"{name}　{count} {unit}" for name, count in counts.most_common())])
         for label, unit, counts in categories if counts
     )
     text_box(
-        slide, 0.65, 6.91, 12.0, 0.36,
+        slide, 0.92, 6.67, 11.77, 0.28,
         f"同一客戶同名專案合併計算。客戶類別採本期最近填寫值。逾期判定日 {cutoff:%Y/%m/%d}。",
         11, MUTED,
     )
 
 
-def add_important(deck, person, period, summary):
-    slide = person_slide(deck, person, period, "重要專案")
+def add_important(deck, sample, person, period, summary):
+    slide = person_slide(deck, sample, person, period, "重要專案")
     if not summary.important:
-        text_box(slide, 0.65, 2.04, 12.0, 0.55, "本期沒有可整理的專案。", 20, MUTED)
+        text_box(slide, 0.92, 2.04, 11.77, 0.55, "本期沒有可整理的專案。", 20, MUTED)
         return
     rows = [("專案與客戶", "工作進度摘錄", "入選原因與追蹤")]
     notes = []
@@ -294,23 +322,25 @@ def add_important(deck, person, period, summary):
             f"最近更新 {project.activity:%Y/%m/%d}　來源報告 #{project.source}\n"
             f"專案內容 {project.details or '未填寫'}\n進度 {project.progress or '未填寫'}"
         )
-    data_table(slide, 0.65, 1.81, (3.00, 6.22, 2.80), [0.49] + [1.12] * (len(rows) - 1), rows, 15)
+    data_table(slide, 0.92, 1.74, (3.00, 5.97, 2.80), [0.49] + [1.05] * (len(rows) - 1), rows, 15)
     text_box(
-        slide, 0.65, 6.93, 12.0, 0.32,
+        slide, 0.92, 6.67, 11.77, 0.28,
         f"最多列出 {IMPORTANT_LIMIT} 個專案。完整摘錄與來源報告編號見簡報備註。", 11, MUTED,
     )
     slide.notes_slide.notes_text_frame.text = "\n\n".join(notes)
 
 
-def write_kpi_presentation(output, people, start, end, cutoff):
-    deck = Presentation()
-    deck.slide_width = Inches(40 / 3)
-    deck.slide_height = Inches(7.5)
+def write_kpi_presentation(output, people, start, end, cutoff, template):
+    deck, sample = open_kpi_template(template)
+    source_slide_ids = list(deck.slides._sldIdLst)
     deck.core_properties.title = "TDL 研發 KPI 月報"
     deck.core_properties.author = "TDL 研發報告管理系統"
     period = start if start == end else f"{start} 至 {end}"
     for person, entries in people:
         summary = summarize(entries, cutoff)
-        add_overview(deck, person, period, summary, cutoff)
-        add_important(deck, person, period, summary)
+        add_overview(deck, sample, person, period, summary, cutoff)
+        add_important(deck, sample, person, period, summary)
+    for slide_id in source_slide_ids:
+        deck.part.drop_rel(slide_id.rId)
+        deck.slides._sldIdLst.remove(slide_id)
     deck.save(output)

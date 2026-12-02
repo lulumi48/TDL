@@ -31,7 +31,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from drive_store import Database, StorageUnavailable
 from excel_import import ExcelImportError, parse_excel
-from kpi_report import WorkEntry, write_kpi_presentation
+from kpi_report import KpiTemplateError, WorkEntry, write_kpi_presentation
 
 ROOT = Path(__file__).resolve().parent
 PRODUCTION = os.environ.get("TDL_PRODUCTION") == "1"
@@ -1643,13 +1643,33 @@ def monthly_kpi():
     cutoff = min(datetime.date(year, month, monthrange(year, month)[1]), datetime.datetime.now(TAIPEI).date())
     ordered = [people[name] for name in sorted(people, key=str.casefold)]
     result = io.BytesIO()
-    write_kpi_presentation(result, ordered, start, end, cutoff)
+    try:
+        write_kpi_presentation(result, ordered, start, end, cutoff, kpi_template())
+    except KpiTemplateError as error:
+        return page(
+            '<section><p role="alert">{{error}}</p><a href="{{url_for(\'home\')}}">返回總覽</a></section>',
+            error=error,
+        ), 503
     result.seek(0)
     period = start if start == end else f"{start}_{end}"
     return send_file(
         result, download_name=f"TDL_KPI月報_{period}.pptx", as_attachment=True,
         mimetype="application/vnd.openxmlformats-officedocument.presentationml.presentation",
     )
+
+
+@cache
+def kpi_template():
+    try:
+        if PRODUCTION:
+            file_id = os.environ.get("TDL_KPI_TEMPLATE_FILE_ID", "")
+            if not file_id:
+                raise KpiTemplateError("尚未設定 TRIO PowerPoint 範本。")
+            return store.read_attachment(file_id)
+        path = Path(os.environ.get("TDL_KPI_TEMPLATE_PATH") or ROOT / "data" / "kpi_template.pptx")
+        return path.read_bytes()
+    except OSError as error:
+        raise KpiTemplateError("找不到 TRIO PowerPoint 範本，請聯絡管理員。") from error
 
 
 if __name__ == "__main__":
