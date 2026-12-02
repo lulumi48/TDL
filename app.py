@@ -32,6 +32,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from drive_store import Database, StorageUnavailable
 from excel_import import ExcelImportError, parse_excel
 from kpi_report import KpiTemplateError, WorkEntry, write_kpi_presentation
+from market_signals import current_market_signals
 
 ROOT = Path(__file__).resolve().parent
 PRODUCTION = os.environ.get("TDL_PRODUCTION") == "1"
@@ -866,7 +867,7 @@ HOME_TEMPLATE = """
     {% if admin %}
       <button type="submit" formaction="{{url_for('monthly_report')}}">產生月報（Excel）</button>
       <button type="submit" formaction="{{url_for('monthly_kpi')}}">產生 KPI 月報（PPT）</button>
-      <p class="muted">KPI 月報依所選月份統計所有人員。</p>
+      <p class="muted">KPI 月報依所選月份統計所有人員，並對照最新可取得的公開市場指標。</p>
     {% endif %}
   </form>
 </section>
@@ -1640,11 +1641,13 @@ def monthly_kpi():
         return page("<section><h2>沒有可產生月報的人員</h2><a href=\"/\">返回總覽</a></section>"), 404
 
     year, month = map(int, end.split("-"))
-    cutoff = min(datetime.date(year, month, monthrange(year, month)[1]), datetime.datetime.now(TAIPEI).date())
+    today = datetime.datetime.now(TAIPEI).date()
+    cutoff = min(datetime.date(year, month, monthrange(year, month)[1]), today)
     ordered = [people[name] for name in sorted(people, key=str.casefold)]
     result = io.BytesIO()
     try:
-        write_kpi_presentation(result, ordered, start, end, cutoff, kpi_template())
+        template = kpi_template()
+        write_kpi_presentation(result, ordered, start, end, cutoff, template, current_market_signals(today), today)
     except KpiTemplateError as error:
         return page(
             '<section><p role="alert">{{error}}</p><a href="{{url_for(\'home\')}}">返回總覽</a></section>',

@@ -19,6 +19,8 @@ from pptx.exc import PackageNotFoundError
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
+from market_signals import AUTO, NETWORK, POWER, SERVER
+
 FONT = "Microsoft JhengHei"
 INK = "25292A"
 TEXT = "313638"
@@ -38,6 +40,24 @@ PROJECT_LABELS = {
     "fae/客訴": "FAE/客訴", "fae客訴": "FAE/客訴", "客訴": "FAE/客訴",
 }
 IMPORTANT_LIMIT = 4
+APPLICATION_TERMS = (
+    (SERVER, r"伺服器|服务器|資料中心|數據中心|数据中心|\b(?:server|data[ -]?cent(?:er|re)|bbu|hpc)\b"),
+    (NETWORK, r"網通|网通|交換器|交换机|路由器|基地台|光通訊|光通信|\b(?:router|ethernet|pon|telecom)\b"),
+    (AUTO, r"車[用載規]|车[用载规]|汽車|汽车|電動車|电动车|\b(?:bev|phev|ev|automotive|aec[- ]?q\d+)\b"),
+    ("工業／自動化", r"工業|工业|機器人|机器人|自動化|自动化|\b(?:ipc|plc|robotics?)\b"),
+    ("消費電子", r"消費性|消費電子|消费电子|筆電|筆記型電腦|手机|手機|平板電腦|穿戴|\b(?:notebook|laptop|smartphone|tablet|atx)\b"),
+    ("醫療", r"醫療|医疗|醫電|\bmedical\b"),
+    (POWER, r"儲能|储能|逆變器|逆变器|光伏|太陽能|太阳能|\b(?:ess|inverter)\b"),
+)
+APPLICATION_PATTERNS = tuple((label, re.compile(pattern)) for label, pattern in APPLICATION_TERMS)
+GENERIC_POWER = re.compile(r"電源|电源|\b(?:psu|ups|dc[ -/]*dc)\b")
+ADOPTION_STAGES = {"已導入", "已量產", "入bom"}
+APPLICATION_ACTIONS = {
+    SERVER: "與客戶確認伺服器電源的功率密度、溫升與驗證日期。",
+    NETWORK: "核對交換器、路由器平台的規格確認及送樣時程。",
+    POWER: "確認電源及儲能案的效率、可靠度與驗證條件。",
+    AUTO: "核對車用規格、可靠度要求與客戶認證時程。",
+}
 
 
 class KpiTemplateError(ValueError):
@@ -98,6 +118,14 @@ class WorkSummary:
     important: list
 
 
+@dataclass(frozen=True)
+class DepartmentProject:
+    project: Project
+    people: frozenset
+    application: str
+    adopted: bool
+
+
 def date_key(entry):
     return entry.activity, entry.updated or "", entry.id
 
@@ -133,27 +161,45 @@ def project_summary(entries, cutoff):
     )
 
 
-def summarize(entries, cutoff):
-    projects_by_key = defaultdict(list)
-    customer_names = {}
-    customer_types = {}
+def normalize_work(entries):
     for entry in sorted(entries, key=date_key, reverse=True):
         data = {key: known_value(clean_text(value)) for key, value in entry.data.items()}
-        title, details = data["專案名稱"], data["專案內容"]
-        if not any((title, details, data["進度說明"], data["備註"])):
+        if not any(data[key] for key in ("專案名稱", "專案內容", "進度說明", "備註")):
             continue
-        customer = normalized(data["客戶名稱"])
-        if customer:
-            customer_names.setdefault(customer, data["客戶名稱"])
-            if data["客戶類型"]:
-                customer_types.setdefault(customer, data["客戶類型"])
         category = data["專案類別"]
         status = data["執行狀態"]
         data["專案類別"] = PROJECT_LABELS.get(normalized(category).replace(" ", ""), category or "未分類")
         data["執行狀態"] = STATUS_LABELS.get(status, status or "未填寫")
+        yield WorkEntry(entry.id, entry.activity, entry.updated, entry.follow_up, data)
+
+
+def group_projects(entries):
+    projects_by_key = defaultdict(list)
+    for entry in entries:
+        data = entry.data
+        customer = normalized(data["客戶名稱"])
+        title, details = data["專案名稱"], data["專案內容"]
         key = (customer, normalized(title)) if title else (customer, normalized(details), entry.id if not details else None)
-        projects_by_key[key].append(WorkEntry(entry.id, entry.activity, entry.updated, entry.follow_up, data))
-    projects = [project_summary(group, cutoff) for group in projects_by_key.values()]
+        projects_by_key[key].append(entry)
+    return projects_by_key.values()
+
+
+def customer_labels(entries):
+    names, types = {}, {}
+    for entry in entries:
+        data = entry.data
+        key = normalized(data["客戶名稱"])
+        if key:
+            names.setdefault(key, data["客戶名稱"])
+            if data["客戶類型"]:
+                types.setdefault(key, data["客戶類型"])
+    return names, types
+
+
+def summarize(entries, cutoff):
+    work = list(normalize_work(entries))
+    customer_names, customer_types = customer_labels(work)
+    projects = [project_summary(group, cutoff) for group in group_projects(work)]
     labels = {}
     types = Counter()
     for name in customer_names:
@@ -167,6 +213,54 @@ def summarize(entries, cutoff):
         types, Counter(project.category for project in projects), Counter(project.status for project in projects),
         sorted(projects, key=lambda project: (project.priority, project.activity, project.source), reverse=True)[:IMPORTANT_LIMIT],
     )
+
+
+def classify_application(entries):
+    field_weights = (("專案名稱", 5), ("客戶類型", 3), ("專案內容", 3), ("進度說明", 1))
+    scores = {}
+    for label, pattern in APPLICATION_PATTERNS:
+        score = sum(
+            weight for field, weight in field_weights
+            if any(pattern.search(normalized(entry.data[field])) for entry in entries)
+        )
+        if score:
+            scores[label] = score
+    if not scores:
+        if any(GENERIC_POWER.search(normalized(entry.data[field])) for entry in entries for field, _ in field_weights):
+            return POWER
+        return "未分類"
+    highest = max(scores.values())
+    leaders = [label for label, score in scores.items() if score == highest]
+    return leaders[0] if len(leaders) == 1 else "待確認"
+
+
+def department_projects(people, cutoff):
+    owners = {entry.id: index for index, (_, reports) in enumerate(people) for entry in reports}
+    entries = list(normalize_work(entry for _, reports in people for entry in reports))
+    projects = [
+        DepartmentProject(
+            project_summary(group, cutoff), frozenset(owners[entry.id] for entry in group),
+            classify_application(group), normalized(group[0].data["客戶狀態"]) in ADOPTION_STAGES,
+        )
+        for group in group_projects(entries)
+    ]
+    names, types = customer_labels(entries)
+    return projects, names, types
+
+
+def group_analysis(projects, key):
+    groups = defaultdict(list)
+    for project in projects:
+        groups[key(project)].append(project)
+    return sorted(groups.items(), key=lambda item: (-len(item[1]), normalized(item[0])))
+
+
+def completed(projects):
+    return sum(entry.project.status == "已完成" for entry in projects)
+
+
+def overdue(projects):
+    return sum(entry.project.priority == 6 for entry in projects)
 
 
 def clip(text, limit):
@@ -236,6 +330,7 @@ def data_table(slide, x, y, widths, row_heights, rows, size, number_columns=()):
                 cell.text_frame, str(value), size, INK if index == 0 else TEXT,
                 index == 0, PP_ALIGN.RIGHT if col in number_columns else PP_ALIGN.LEFT,
             )
+    return table
 
 
 def open_kpi_template(template):
@@ -274,16 +369,19 @@ def distribution_rows(counter, max_rows=5):
     return rows or [("無資料", "")]
 
 
-def add_overview(deck, sample, person, period, summary, cutoff):
-    slide = person_slide(deck, sample, person, period, "工作概況")
-    metrics = (
-        ("專案數", summary.project_count), ("客戶數", summary.customer_count),
-        ("已完成專案", summary.completed), ("逾期追蹤", summary.overdue),
-    )
+def metric_strip(slide, metrics):
     for index, (label, value) in enumerate(metrics):
         x = 0.92 + index * 3.00
         text_box(slide, x, 1.72, 2.78, 0.68, str(value), 39, INK, True)
         text_box(slide, x, 2.43, 2.78, 0.37, label, 16, MUTED)
+
+
+def add_overview(deck, sample, person, period, summary, cutoff):
+    slide = person_slide(deck, sample, person, period, "工作概況")
+    metric_strip(slide, (
+        ("專案數", summary.project_count), ("客戶數", summary.customer_count),
+        ("已完成專案", summary.completed), ("逾期追蹤", summary.overdue),
+    ))
     text_box(slide, 0.92, 3.00, 11.77, 0.37, f"本期工作報告 {summary.report_count} 筆", 16, ACCENT, True)
     if not summary.project_count:
         return
@@ -330,12 +428,164 @@ def add_important(deck, sample, person, period, summary):
     slide.notes_slide.notes_text_frame.text = "\n\n".join(notes)
 
 
-def write_kpi_presentation(output, people, start, end, cutoff, template):
+def department_table(slide, widths, headers, values, number_columns, y=3.03):
+    rows = [headers, *values]
+    return data_table(slide, 0.92, y, widths, [0.45] + [0.47] * len(values), rows, 15, number_columns)
+
+
+def department_footnote(slide, text):
+    text_box(slide, 0.92, 6.64, 11.77, 0.26, text, 11, MUTED)
+
+
+def percent(numerator, denominator):
+    return f"{100 * numerator / denominator:.1f}%" if denominator else "—"
+
+
+def add_project_analysis(deck, sample, period, projects, cutoff):
+    slide = person_slide(deck, sample, "部門研發 KPI 月報", period, "專案分析")
+    cross_team = sum(len(entry.people) > 1 for entry in projects)
+    metric_strip(slide, (
+        ("去重後專案", len(projects)), ("專案完成率", percent(completed(projects), len(projects))),
+        ("跨人員專案", cross_team), ("逾期追蹤", overdue(projects)),
+    ))
+    if not projects:
+        text_box(slide, 0.92, 3.14, 11.77, 0.5, "所選期間沒有可分析的專案。", 17, MUTED)
+        return
+    groups = group_analysis(projects, lambda entry: entry.project.category)
+    visible = groups[:5]
+    if len(groups) > 5:
+        visible.append(("其他類別", [entry for _, group in groups[5:] for entry in group]))
+    statuses = Counter(entry.project.status for entry in projects)
+    values = [
+        (clip(label, 31), len(group), completed(group),
+         sum(entry.project.status == "暫停開發" for entry in group), overdue(group))
+        for label, group in visible
+    ]
+    department_table(slide, (4.15, 1.91, 1.90, 1.90, 1.91),
+                     ("專案類別", "專案", "已完成", "暫停開發", "逾期追蹤"), values, (1, 2, 3, 4))
+    department_footnote(slide, f"全員同客戶同名專案合併，採期內最近紀錄。逾期判定日 {cutoff:%Y/%m/%d}。")
+    slide.notes_slide.notes_text_frame.text = "\n".join([
+        "專案類別明細", *(f"{label}　{len(group)} 件" for label, group in groups),
+        "", "最新執行狀態", *(f"{label}　{value} 件" for label, value in statuses.most_common()),
+        "", "未填案名時以專案內容去重，欠缺案名與內容時按報告編號計算。",
+    ])
+
+
+def add_customer_analysis(deck, sample, period, projects, names, types):
+    slide = person_slide(deck, sample, "部門研發 KPI 月報", period, "客戶分析")
+    named = [entry for entry in projects if entry.project.customer]
+    groups = group_analysis(named, lambda entry: normalized(entry.project.customer))
+    top_three = sum(len(group) for _, group in groups[:3])
+    metric_strip(slide, (
+        ("具名客戶", len(groups)), ("客戶專案", len(named)),
+        ("前三大客戶專案占比", percent(top_three, len(named))),
+        ("已導入或量產專案", sum(entry.adopted for entry in named)),
+    ))
+    if not named:
+        text_box(slide, 0.92, 3.14, 11.77, 0.5, "所選期間沒有具名客戶的專案。", 17, MUTED)
+        return
+    shown = groups[:6]
+    values = [
+        (clip(names[key], 25), clip(types.get(key, "未分類"), 17), len(group),
+         sum(entry.adopted for entry in group), overdue(group), len(set().union(*(entry.people for entry in group))))
+        for key, group in shown
+    ]
+    department_table(slide, (3.22, 2.26, 1.20, 1.88, 1.58, 1.63),
+                     ("重點客戶", "客戶類型", "專案", "導入／量產", "逾期追蹤", "參與人數"), values, (2, 3, 4, 5))
+    omitted = len(projects) - len(named)
+    department_footnote(slide, f"以具名客戶的專案計算占比。未填客戶的 {omitted} 個專案計入專案分析。")
+    slide.notes_slide.notes_text_frame.text = "\n".join([
+        "按專案數排序的全部具名客戶",
+        *(f"{names[key]}　{types.get(key, '未分類')}　{len(group)} 件" for key, group in groups),
+    ])
+
+
+def add_application_analysis(deck, sample, period, projects, groups):
+    slide = person_slide(deck, sample, "部門研發 KPI 月報", period, "應用分析")
+    counts = dict(groups)
+    unknown = len(counts.get("未分類", []))
+    uncertain = len(counts.get("待確認", []))
+    metric_strip(slide, (
+        ("辨識出應用的專案", len(projects) - unknown - uncertain),
+        ("未分類專案", unknown), ("應用待確認專案", uncertain),
+    ))
+    if not projects:
+        text_box(slide, 0.92, 3.14, 11.77, 0.5, "所選期間沒有可辨識應用的專案。", 17, MUTED)
+        return
+    visible = groups[:5]
+    if len(groups) > 5:
+        visible.append(("其他應用", [entry for _, group in groups[5:] for entry in group]))
+    values = [
+        (label, len(group), percent(len(group), len(projects)), completed(group), overdue(group))
+        for label, group in visible
+    ]
+    department_table(slide, (4.15, 1.91, 1.90, 1.90, 1.91),
+                     ("推估應用", "專案", "占全體", "已完成", "逾期追蹤"), values, (1, 2, 3, 4))
+    department_footnote(slide, "依案名、客戶類型、內容與進度辨識主要應用。線索不足或同分案件另列。")
+    slide.notes_slide.notes_text_frame.text = "\n".join([
+        "各應用專案明細", *(f"{label}　{len(group)} 件" for label, group in groups),
+        "", "每個專案最多計入一個應用。案名的權重高於內文或進度。多個應用同分時列為待確認。",
+    ])
+
+
+def market_follow_up(signal, group):
+    if not group:
+        return "本期無對應專案。向業務確認近期詢價或規格需求。"
+    if signal.change < 0:
+        return "核對現有專案的客戶時程與送樣需求是否有變。"
+    return APPLICATION_ACTIONS[signal.application]
+
+
+def add_market_analysis(deck, sample, period, as_of, market, applications):
+    slide = person_slide(deck, sample, "部門研發 KPI 月報", period, "市場需求對照")
+    if not market:
+        text_box(slide, 0.92, 2.0, 11.77, 0.56, "目前無可用的公開市場指標。", 18, MUTED)
+        return
+    by_application = dict(applications)
+    rows = [("應用方向", "外部需求指標", "本期部門案件", "建議核對事項")]
+    notes = []
+    for signal in market:
+        group = by_application.get(signal.application, [])
+        period_label = signal.period.isoformat()[:7]
+        freshness = "（備用資料）" if signal.cached else ""
+        result = f"{signal.indicator} {signal.change:+.1f}%"
+        rows.append((
+            signal.application, f"{result}\n{period_label}　{signal.publisher}{freshness}",
+            f"{len(group)} 個專案\n{overdue(group)} 個逾期", market_follow_up(signal, group),
+        ))
+        notes.append(
+            f"{signal.application}\n{result}（與上年同月比較）\n"
+            f"指標月份 {period_label}　{signal.publisher}{freshness}\n{signal.url}"
+        )
+    table = data_table(
+        slide, 0.92, 1.73, (1.95, 4.36, 1.82, 3.64), [0.48] + [1.04] * len(market), rows, 14,
+    )
+    for index, signal in enumerate(market, 1):
+        citation = table.cell(index, 1).text_frame.paragraphs[-1].runs[0]
+        citation.hyperlink.address = signal.url
+    department_footnote(
+        slide, f"市場資料檢核日 {as_of:%Y/%m/%d}。增減為年比。出口額與新訂單是產業指標，建議需向客戶確認。",
+    )
+    slide.notes_slide.notes_text_frame.text = "\n\n".join([
+        "內部案件依月報月份統計。外部指標採來源各自最新可取得的期間，與內部月份可不同。",
+        "美國訂單數據為季節調整後名目金額。台灣出口為名目美元統計。這些品類涵蓋本表應用以外的產品。",
+        "標為備用資料的列使用最近一次可用或隨系統核對的公開數值。",
+        *notes,
+    ])
+
+
+def write_kpi_presentation(output, people, start, end, cutoff, template, market, as_of):
     deck, sample = open_kpi_template(template)
     source_slide_ids = list(deck.slides._sldIdLst)
     deck.core_properties.title = "TDL 研發 KPI 月報"
     deck.core_properties.author = "TDL 研發報告管理系統"
     period = start if start == end else f"{start} 至 {end}"
+    projects, names, types = department_projects(people, cutoff)
+    applications = group_analysis(projects, lambda entry: entry.application)
+    add_project_analysis(deck, sample, period, projects, cutoff)
+    add_customer_analysis(deck, sample, period, projects, names, types)
+    add_application_analysis(deck, sample, period, projects, applications)
+    add_market_analysis(deck, sample, period, as_of, market, applications)
     for person, entries in people:
         summary = summarize(entries, cutoff)
         add_overview(deck, sample, person, period, summary, cutoff)
