@@ -15,6 +15,7 @@ from hashlib import sha256
 from math import ceil
 from pathlib import Path
 from uuid import uuid4
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 from zoneinfo import ZoneInfo
 
 import click
@@ -96,6 +97,12 @@ FAILED_LOGINS = OrderedDict()
 PASSWORD_HASH_METHOD = "pbkdf2:sha256:1000000"
 INVITE_LIFETIME = datetime.timedelta(hours=24)
 ACCOUNT_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.\-]{2,63}"
+ACCOUNT_COLUMNS = {
+    "deleted": "INTEGER NOT NULL DEFAULT 0",
+    "session_version": "TEXT NOT NULL DEFAULT ''",
+    "export_profile": "TEXT NOT NULL DEFAULT ''",
+}
+ACCOUNT_ROLES = {"staff": "一般使用者", "admin": "管理員"}
 INVITE_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS registration_invites "
     "(digest TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)"
@@ -119,6 +126,32 @@ SCHEMA = (
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
+
+
+def user_columns(conn):
+    return {column["name"] for column in conn.execute("PRAGMA table_info(users)")}
+
+
+def add_account_columns(conn):
+    existing = user_columns(conn)
+    for name, definition in ACCOUNT_COLUMNS.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {name} {definition}")
+
+
+def user_account(conn, name):
+    row = conn.execute("SELECT * FROM users WHERE name=?", (name,)).fetchone()
+    return dict(row) if row else None
+
+
+def current_account(conn):
+    account = user_account(conn, session.get("user"))
+    if (
+        account and not account.get("deleted")
+        and account.get("session_version", "") == session.get("session_version", "")
+    ):
+        return account
+    return None
 
 
 def migrate_opening_date(data):
@@ -275,13 +308,18 @@ def add_response_headers(response):
     return response
 
 
-BASE='''<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>RD & FAE</title><style>*{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:#18324b;font:15px system-ui}header{background:#173752;color:white;padding:20px 5%;display:flex;justify-content:space-between;align-items:center}header a{color:white}main{max-width:1250px;margin:25px auto;padding:0 20px}section{background:white;border:1px solid #dce5ed;border-radius:10px;padding:22px;margin:16px 0}a{color:#245d98}button,.btn{background:#245d98;color:white;padding:10px 16px;border:0;border-radius:6px;text-decoration:none;cursor:pointer;display:inline-block}input,textarea,select{font:inherit;border:1px solid #cbd5e1;border-radius:5px;padding:9px;width:100%}label{display:block;margin:12px 0}textarea{min-height:80px}table{border-collapse:collapse;width:100%}td,th{padding:10px;text-align:left;border-bottom:1px solid #e2e8f0}th{background:#e8eff6}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}.stat{background:white;padding:18px;border-radius:8px;font-size:20px}.muted{color:#64748b}form.inline{display:inline}header form{margin:0}</style><header><b>RD & FAE ｜研發報告管理系統</b>{% if session.get('user') %}<span>{{session.user}}　<a href="/">總覽</a>　<a href="/password">修改密碼</a>　<form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{{session.csrf}}"><button>登出</button></form></span>{% endif %}</header><main>'''
+BASE='''<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>RD & FAE</title><style>*{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:#18324b;font:15px system-ui}header{background:#173752;color:white;padding:20px 5%;display:flex;justify-content:space-between;align-items:center}header a{color:white}main{max-width:1250px;margin:25px auto;padding:0 20px}section{background:white;border:1px solid #dce5ed;border-radius:10px;padding:22px;margin:16px 0}a{color:#245d98}button,.btn{background:#245d98;color:white;padding:10px 16px;border:0;border-radius:6px;text-decoration:none;cursor:pointer;display:inline-block}input,textarea,select{font:inherit;border:1px solid #cbd5e1;border-radius:5px;padding:9px;width:100%}label{display:block;margin:12px 0}textarea{min-height:80px}table{border-collapse:collapse;width:100%}td,th{padding:10px;text-align:left;border-bottom:1px solid #e2e8f0}th{background:#e8eff6}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}.stat{background:white;padding:18px;border-radius:8px;font-size:20px}.muted{color:#64748b}form.inline{display:inline}header form{margin:0}</style><header><b>RD & FAE ｜研發報告管理系統</b>{% if session.get('user') %}<span>{{session.user}}　<a href="/">總覽</a>　<a href="/password">修改密碼</a>　<a href="{{url_for('backup')}}">備份我的資料</a>　<form class="inline" method="post" action="/logout"><input type="hidden" name="csrf" value="{{session.csrf}}"><button>登出</button></form></span>{% endif %}</header><main>'''
 def page(body,**kw): return render_template_string(BASE+body+'</main></html>',**kw)
 @app.before_request
 def guard():
     g.csp_nonce = secrets.token_urlsafe(18)
     if request.endpoint == "health":
         return
+    if session.get("user"):
+        with db() as conn:
+            g.account = current_account(conn)
+        if not g.account:
+            session.clear()
     if request.endpoint not in ("login", "register") and not session.get("user"):
         return redirect("/login")
     if "csrf" not in session:
@@ -299,7 +337,9 @@ def request_too_large(_error):
     return page("<section><p>這次上傳超過 50 MB，請分次上傳後再儲存。</p></section>"), 413
 
 
-def admin(): return session.get('role')=='admin'
+def admin():
+    account = getattr(g, "account", None)
+    return bool(account and account["role"] == "admin")
 def getreport(i):
  with db() as c: r=c.execute('SELECT * FROM reports WHERE id=?',(i,)).fetchone()
  if not r or (not admin() and r['owner']!=session['user']): abort(404)
@@ -336,14 +376,16 @@ def login():
   if count >= 8:
    abort(429)
   with db() as c:
-   u = c.execute(
+   row = c.execute(
     "SELECT * FROM users WHERE name IN (?, ?) ORDER BY name = ? DESC LIMIT 1",
     (name, name.lower(), name),
    ).fetchone()
-  if len(password) <= 256 and check_password_hash(u['password'] if u else DUMMY_HASH, password) and u:
+  u = dict(row) if row else {}
+  active = bool(u) and not u.get("deleted")
+  if len(password) <= 256 and check_password_hash(u["password"] if active else DUMMY_HASH, password) and active:
    FAILED_LOGINS.pop(limit_key, None)
    session.clear()
-   session.update(user=u['name'], role=u['role'], csrf=secrets.token_hex(24))
+   session.update(user=u["name"], session_version=u.get("session_version", ""), csrf=secrets.token_hex(24))
    session.permanent = True
    return redirect('/')
   FAILED_LOGINS[limit_key] = (count + 1, until)
@@ -382,11 +424,15 @@ class RegistrationError(ValueError):
     pass
 
 
-def register_user(name, display, password, confirmation, invite):
-    if not re.fullmatch(ACCOUNT_PATTERN, name):
+def validate_account_info(name, display, current_name=None):
+    if name != current_name and not re.fullmatch(ACCOUNT_PATTERN, name):
         raise RegistrationError("請依照格式輸入帳號。")
     if not 1 <= len(display) <= 64 or any(unicodedata.category(char).startswith("C") for char in display):
         raise RegistrationError("請輸入有效姓名，最多 64 個字元。")
+
+
+def register_user(name, display, password, confirmation, invite):
+    validate_account_info(name, display)
     if not 12 <= len(password) <= 256:
         raise RegistrationError("密碼長度須為 12 至 256 個字元。")
     if password != confirmation:
@@ -407,6 +453,7 @@ def register_user(name, display, password, confirmation, invite):
             raise RegistrationError(invalid_invite)
 
     with db(write=True) as conn:
+        add_account_columns(conn)
         used = conn.execute(
             "DELETE FROM registration_invites WHERE digest=? AND expires_at>?",
             (digest, int(time.time())),
@@ -416,8 +463,8 @@ def register_user(name, display, password, confirmation, invite):
         if conn.execute("SELECT 1 FROM users WHERE name=? COLLATE NOCASE", (name,)).fetchone():
             raise RegistrationError("此帳號已有人使用，請換一個帳號。")
         conn.execute(
-            "INSERT INTO users(name, display, password, role) VALUES (?, ?, ?, 'staff')",
-            (name.lower(), display, hash_password(password)),
+            "INSERT INTO users(name, display, password, role, session_version) VALUES (?, ?, ?, 'staff', ?)",
+            (name.lower(), display, hash_password(password), uuid4().hex),
         )
 
 
@@ -450,15 +497,20 @@ def logout(): session.clear();return redirect('/login')
 def password():
  msg=''
  if request.method=='POST':
+  version = None
   with db(write=True) as c:
-   u = c.execute('SELECT * FROM users WHERE name=?', (session['user'],)).fetchone()
+   u = current_account(c)
    p = request.form.get('new', '')
    old = request.form.get('old', '')
    if u and 12 <= len(p) <= 256 and len(old) <= 256 and check_password_hash(u['password'], old):
-    c.execute('UPDATE users SET password=? WHERE name=?', (hash_password(p), session['user']))
+    add_account_columns(c)
+    version = uuid4().hex
+    c.execute('UPDATE users SET password=?, session_version=? WHERE name=?', (hash_password(p), version, u['name']))
     msg = '已更新密碼'
    else:
     msg = '原密碼錯誤或新密碼長度須為 12 至 256 字元'
+  if version:
+   session['session_version'] = version
  return page('<section><h2>修改密碼</h2><form method="post">'+TOKEN+'<label>原密碼<input type="password" name="old" required></label><label>新密碼（至少12字元）<input type="password" name="new" required></label><button>更新</button></form>{{msg}}</section>',msg=msg)
 def report_values(data):
     values = {key: data.get(key, "") for key in FIELDS}
@@ -480,6 +532,7 @@ def matches(query, values):
 
 USERS_TEMPLATE = """
 <h1>使用者清單</h1>
+{% for message in messages %}<p role="status">{{message}}</p>{% endfor %}
 <section>
   <h2>邀請新使用者</h2>
   <p>將一次性邀請碼交給新使用者，有效期限為 24 小時。</p>
@@ -500,10 +553,14 @@ USERS_TEMPLATE = """
   <p>共 {{users|length}} 位使用者</p>
   {% if users %}
     <table>
-      <thead><tr><th scope="col">帳號</th><th scope="col">姓名</th><th scope="col">權限</th></tr></thead>
+      <thead><tr><th scope="col">帳號</th><th scope="col">姓名</th><th scope="col">權限</th>
+        <th scope="col">狀態</th><th scope="col">操作</th></tr></thead>
       <tbody>
         {% for user in users %}
-          <tr><td>{{user.name}}</td><td>{{user.display}}</td><td>{{'管理員' if user.role == 'admin' else '一般使用者'}}</td></tr>
+          <tr><td>{{user.name}}</td><td>{{user.display}}</td><td>{{roles[user.role]}}</td>
+            <td>{{'已刪除' if user.deleted else '啟用中'}}</td>
+            <td><a href="{{url_for('manage_user', account=user.name)}}">{{'復原' if user.deleted else '編輯'}}</a></td>
+          </tr>
         {% endfor %}
       </tbody>
     </table>
@@ -522,6 +579,7 @@ def users():
         issued_at = datetime.datetime.now(TAIPEI)
         expires_at = issued_at + INVITE_LIFETIME
         with db(write=True) as conn:
+            require_current_admin(conn)
             conn.execute(INVITE_SCHEMA)
             conn.execute("DELETE FROM registration_invites WHERE expires_at<=?", (int(issued_at.timestamp()),))
             conn.execute(
@@ -529,25 +587,174 @@ def users():
                 (sha256(invite.encode()).hexdigest(), int(expires_at.timestamp())),
             )
     with db() as conn:
+        status = "deleted" if "deleted" in user_columns(conn) else "0 AS deleted"
         accounts = conn.execute(
-            "SELECT name, display, role FROM users ORDER BY name COLLATE NOCASE"
+            f"SELECT name, display, role, {status} FROM users ORDER BY deleted, name COLLATE NOCASE"
         ).fetchall()
     query = request.args.get("q", "")[:64]
     return page(
         USERS_TEMPLATE, users=[account for account in accounts if matches(query, (account["name"], account["display"]))],
-        query=query, invite=invite, expires_at=expires_at,
+        query=query, invite=invite, expires_at=expires_at, roles=ACCOUNT_ROLES, messages=get_flashed_messages(),
     )
 
 
-def accessible_reports():
-    query = "SELECT reports.*, users.display AS owner_display FROM reports LEFT JOIN users ON users.name=reports.owner"
-    args = ()
+MANAGE_USER_TEMPLATE = """
+<h1>管理帳號</h1>
+<p><a href="{{url_for('users')}}">返回使用者清單</a></p>
+{% if error %}<p role="alert">{{error}}</p>{% endif %}
+<section style="max-width:550px">
+{% if account.get('deleted') %}
+  <h2>{{account.name}} 已刪除</h2>
+  <p>復原後，使用者可用原帳號登入並存取原有的報告。</p>
+  <form method="post">
+    """ + TOKEN + """
+    <input type="hidden" name="version" value="{{version}}">
+    <button name="action" value="restore">復原帳號</button>
+  </form>
+{% else %}
+  <h2>編輯 {{account.name}}</h2>
+  <form method="post">
+    """ + TOKEN + """
+    <input type="hidden" name="version" value="{{version}}">
+    <label>帳號<input name="name" value="{{fields.name}}" maxlength="64" required></label>
+    <label>姓名<input name="display" value="{{fields.display}}" maxlength="64" required></label>
+    <label>權限
+      <select name="role">{% for value, label in roles.items() %}
+        <option value="{{value}}" {% if value == fields.role %}selected{% endif %}>{{label}}</option>
+      {% endfor %}</select>
+    </label>
+    <label>重設密碼（選填）<input type="password" name="password" autocomplete="new-password" minlength="12" maxlength="256"></label>
+    <p class="muted">新密碼至少 12 個字元。帳號、權限或密碼變更後，使用者需重新登入。</p>
+    <button name="action" value="save">儲存變更</button>
+  </form>
+</section>
+<section style="max-width:550px">
+  <h2>刪除帳號</h2>
+  <p>刪除後會立即登出該使用者並停用登入。原有報告會保留，可由管理員復原帳號。</p>
+  <form method="post">
+    """ + TOKEN + """
+    <input type="hidden" name="version" value="{{version}}">
+    <label><input type="checkbox" style="width:auto" name="confirm_delete" value="yes" required> 確認刪除此帳號</label>
+    <button name="action" value="delete">刪除帳號</button>
+  </form>
+{% endif %}
+</section>
+"""
+
+
+def require_current_admin(conn):
+    account = current_account(conn)
+    if not account or account["role"] != "admin":
+        abort(403)
+
+
+def account_revision(account):
+    values = [account["name"], account["display"], account["role"],
+              account.get("deleted", 0), account.get("session_version", "")]
+    return sha256(json.dumps(values, ensure_ascii=True).encode()).hexdigest()
+
+
+def save_managed_account(conn, account, fields, password, action):
+    name = account["name"]
+    deleted = account["deleted"]
+    role = account["role"]
+    if action == "restore" and deleted:
+        conn.execute("UPDATE users SET deleted=0, session_version=? WHERE name=?", (uuid4().hex, name))
+        return "帳號已復原。", True
+    if deleted or action not in ("save", "delete"):
+        raise RegistrationError("此帳號的狀態已有變更，請重新操作。")
+    if action == "save":
+        validate_account_info(fields["name"], fields["display"], name)
+        if fields["role"] not in ACCOUNT_ROLES:
+            raise RegistrationError("請選擇有效的帳號權限。")
+        if password and not 12 <= len(password) <= 256:
+            raise RegistrationError("新密碼長度須為 12 至 256 個字元。")
+
+    new_role = fields["role"] if action == "save" else role
+    if role == "admin" and (action == "delete" or new_role != role):
+        other = conn.execute("SELECT 1 FROM users WHERE role='admin' AND deleted=0 AND name<>? LIMIT 1", (name,)).fetchone()
+        if not other:
+            raise RegistrationError("系統至少需要保留一個啟用中的管理員帳號。")
+    if action == "delete":
+        conn.execute("UPDATE users SET deleted=1, session_version=? WHERE name=?", (uuid4().hex, name))
+        return "帳號已刪除，原有報告已保留。", True
+
+    new_name = fields["name"] if fields["name"] == name else fields["name"].lower()
+    if new_name != name:
+        if conn.execute("SELECT 1 FROM users WHERE name=? COLLATE NOCASE AND name<>?", (new_name, name)).fetchone():
+            raise RegistrationError("此帳號已有人使用，請換一個帳號。")
+        conn.execute("UPDATE reports SET owner=? WHERE owner=?", (new_name, name))
+        conn.execute(
+            """UPDATE reports SET data=json_set(data,'$."負責人員"',?) WHERE owner=? AND json_extract(data,'$."負責人員"')=?""",
+            (new_name, new_name, name),
+        )
+        conn.execute("UPDATE history SET actor=? WHERE actor=?", (new_name, name))
+    reauthenticate = bool(new_name != name or new_role != role or password)
+    version = uuid4().hex if reauthenticate else account["session_version"]
+    profile = account["export_profile"] or (name if new_name != name else "")
+    conn.execute(
+        "UPDATE users SET name=?, display=?, role=?, password=?, session_version=?, export_profile=? WHERE name=?",
+        (new_name, fields["display"], new_role, hash_password(password) if password else account["password"], version, profile, name),
+    )
+    return "帳號資料已更新。", reauthenticate
+
+
+@app.route("/users/<account>/manage", methods=["GET", "POST"])
+def manage_user(account):
     if not admin():
-        query += " WHERE reports.owner=?"
-        args = (session["user"],)
+        abort(403)
+    with db() as conn:
+        target = user_account(conn, account)
+    if not target:
+        abort(404)
+    fields = {key: target[key] for key in ("name", "display", "role")}
+    error = ""
+    if request.method == "POST":
+        action = request.form.get("action")
+        if action == "save":
+            fields = {key: request.form.get(key, "").strip() for key in fields}
+        try:
+            if action == "delete" and request.form.get("confirm_delete") != "yes":
+                raise RegistrationError("請勾選確認再刪除帳號。")
+            with db(write=True) as conn:
+                require_current_admin(conn)
+                add_account_columns(conn)
+                fresh = user_account(conn, account)
+                if not fresh or request.form.get("version") != account_revision(fresh):
+                    abort(409, "帳號已有更新，請重新載入後再操作。")
+                message, reauthenticate = save_managed_account(conn, fresh, fields, request.form.get("password", ""), action)
+        except RegistrationError as problem:
+            error = str(problem)
+        else:
+            if account == session["user"] and reauthenticate:
+                session.clear()
+                flash(message)
+                return redirect(url_for("login"))
+            flash(message)
+            return redirect(url_for("users"))
+    return page(
+        MANAGE_USER_TEMPLATE, account=target, fields=fields, roles=ACCOUNT_ROLES,
+        version=account_revision(target), error=error,
+    ), (400 if error else 200)
+
+
+def accessible_reports():
     with db() as connection:
+        query = report_export_query(connection)
+        args = ()
+        if not admin():
+            query += " WHERE reports.owner=?"
+            args = (session["user"],)
         results = connection.execute(query + " ORDER BY reports.id DESC", args).fetchall()
     return [(row, report_values(json.loads(row["data"]))) for row in results]
+
+
+def report_export_query(conn):
+    profile = "users.export_profile" if "export_profile" in user_columns(conn) else "NULL"
+    return (
+        f"SELECT reports.*, users.display AS owner_display, {profile} AS export_profile "
+        "FROM reports LEFT JOIN users ON users.name=reports.owner"
+    )
 
 
 def filter_reports(visible, months=("", "")):
@@ -748,6 +955,8 @@ def apply_report_change(report_id, original, data, state, comment, owner, upload
     sqlite_updated = False
     try:
         with db(write=True) as connection:
+            if not current_account(connection):
+                abort(403)
             if original:
                 revision = request.form.get("revision")
                 fresh = connection.execute("SELECT updated FROM reports WHERE id=?", (report_id,)).fetchone()
@@ -1227,15 +1436,17 @@ def write_report_sheets(workbook, reports, summary=None, monthly=False):
     for report, data in reports:
         personnel.setdefault(report["owner"], []).append((report, data))
     sheets = []
-    ordered_owners = sorted(
-        personnel, key=lambda owner: int(profiles[owner.casefold()].title) if owner.casefold() in profiles else 10,
-    )
+    layouts = {
+        owner: profiles.get((rows[0][0]["export_profile"] or owner).casefold())
+        for owner, rows in personnel.items()
+    }
+    ordered_owners = sorted(personnel, key=lambda owner: int(layouts[owner].title) if layouts[owner] else 10)
     for owner in ordered_owners:
         rows = personnel[owner]
         display = rows[0][0]["owner_display"] or owner
         title = re.sub(r"[\\/*?:\[\]]", "_", display)[:28].strip("'") or "使用者"
         sheet = workbook.create_sheet(title)
-        write_report_table(sheet, rows, profiles.get(owner.casefold(), default_layout), monthly)
+        write_report_table(sheet, rows, layouts[owner] or default_layout, monthly)
         sheets.append(sheet)
     if monthly and not sheets:
         sheet = workbook.create_sheet("無符合資料")
@@ -1261,6 +1472,101 @@ def send_workbook(workbook, filename, report_sheets):
     workbook.save(result)
     result.seek(0)
     return send_file(result, download_name=filename, as_attachment=True)
+
+
+def backup_snapshot():
+    with db() as connection:
+        account = current_account(connection)
+        if not account:
+            abort(403)
+        owner = account["name"]
+        reports = connection.execute(
+            report_export_query(connection) + " WHERE reports.owner=? ORDER BY reports.id", (owner,),
+        ).fetchall()
+        history = connection.execute(
+            "SELECT history.* FROM history JOIN reports ON reports.id=history.report WHERE reports.owner=? ORDER BY history.id",
+            (owner,),
+        ).fetchall()
+    return account, reports, history
+
+
+def backup_report_data(data, paths):
+    exported = dict(data)
+    if "_attachments" in exported:
+        exported["_attachments"] = [
+            {
+                **{key: item[key] for key in ("id", "kind", "name", "mime")},
+                "backup_path": paths.get(item["id"]),
+            }
+            for item in exported["_attachments"]
+        ]
+    return exported
+
+
+def write_personal_backup(archive, account, reports, history, stamp):
+    owner = account["name"]
+    manifest = {
+        "format_version": 1,
+        "exported_at": stamp.isoformat(),
+        "account": {"name": owner, "display": account["display"]},
+        "reports": [],
+        "history": [],
+    }
+    excel_rows = []
+    attachment_paths = {}
+    for report in reports:
+        data = json.loads(report["data"])
+        paths = {}
+        for index, item in enumerate(data.get("_attachments", []), 1):
+            safe_name = re.sub(r'[<>:"|?*]', "_", attachment_name(item["name"])).strip(". ") or "附件"
+            path = f"附件/{report['id']}/{index}_{safe_name}"
+            archive.writestr(path, store.read_attachment(item["file"]), compress_type=ZIP_STORED)
+            paths[item["id"]] = path
+        attachment_paths[report["id"]] = paths
+        excel_rows.append((report, report_values(data)))
+        entry = {key: report[key] for key in ("id", "owner", "state", "comment", "source", "updated")}
+        entry["data"] = backup_report_data(data, paths)
+        manifest["reports"].append(entry)
+    for change in history:
+        entry = dict(change)
+        entry["data"] = backup_report_data(json.loads(change["data"]), attachment_paths[change["report"]])
+        manifest["history"].append(entry)
+
+    workbook = openpyxl.Workbook()
+    template, profiles = export_layout()
+    workbook.loaded_theme = template.loaded_theme
+    sheet = workbook.active
+    sheet.title = "個人工作報告"
+    layout = profiles.get((account.get("export_profile") or owner).casefold(), template["5"])
+    write_report_table(sheet, excel_rows, layout)
+    excel = io.BytesIO()
+    workbook.save(excel)
+    archive.writestr("工作報告.xlsx", excel.getvalue(), compress_type=ZIP_STORED)
+    archive.writestr("報告與歷程.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+@app.get("/backup")
+def backup():
+    account, reports, history = backup_snapshot()
+    stamp = datetime.datetime.now(TAIPEI)
+    result = tempfile.TemporaryFile()
+    try:
+        with ZipFile(result, "w", ZIP_DEFLATED) as archive:
+            write_personal_backup(archive, account, reports, history, stamp)
+        length = result.tell()
+        result.seek(0)
+        response = send_file(
+            result, mimetype="application/zip", as_attachment=True,
+            download_name=f"TDL_個人備份_{stamp:%Y%m%d_%H%M%S}.zip",
+        )
+        response.content_length = length
+        return response
+    except FileNotFoundError:
+        result.close()
+        return page("<section><p>有附件暫時無法讀取，請稍後重新備份或聯絡管理員。</p></section>"), 409
+    except Exception:
+        result.close()
+        raise
 
 
 @app.get("/export")
