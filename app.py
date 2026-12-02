@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import time
 import unicodedata
+from calendar import monthrange
 from collections import Counter, OrderedDict
 from copy import copy
 from functools import cache
@@ -30,6 +31,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from drive_store import Database, StorageUnavailable
 from excel_import import ExcelImportError, parse_excel
+from kpi_report import WorkEntry, write_kpi_presentation
 
 ROOT = Path(__file__).resolve().parent
 PRODUCTION = os.environ.get("TDL_PRODUCTION") == "1"
@@ -195,18 +197,23 @@ def month_range(monthly=False):
     return start, end
 
 
-def report_month(report, data):
+def report_activity_date(report, data):
     for field in ("更新日期", OPENING_DATE):
         date = calendar_date(data.get(field, ""))
         if date:
-            return date.isoformat()[:7]
+            return date
     try:
         updated = datetime.datetime.fromisoformat(report["updated"].replace("Z", "+00:00"))
     except (AttributeError, ValueError):
-        return ""
+        return None
     if updated.tzinfo:
         updated = updated.astimezone(TAIPEI)
-    return updated.date().isoformat()[:7]
+    return updated.date()
+
+
+def report_month(report, data):
+    activity = report_activity_date(report, data)
+    return activity.isoformat()[:7] if activity else ""
 
 
 def init(source):
@@ -856,7 +863,11 @@ HOME_TEMPLATE = """
     <a class="btn" href="{{url_for('edit', i=0)}}">新增報告</a>
     <a class="btn" href="{{url_for('edit', i=0, _anchor='excel-import')}}">匯入 Excel</a>
     <a class="btn" href="{{url_for('export', **export_filters)}}">匯出 Excel</a>
-    {% if admin %}<button type="submit" formaction="{{url_for('monthly_report')}}">產生月報（Excel）</button>{% endif %}
+    {% if admin %}
+      <button type="submit" formaction="{{url_for('monthly_report')}}">產生月報（Excel）</button>
+      <button type="submit" formaction="{{url_for('monthly_kpi')}}">產生 KPI 月報（PPT）</button>
+      <p class="muted">KPI 月報依所選月份統計所有人員。</p>
+    {% endif %}
   </form>
 </section>
 {% if admin %}
@@ -1599,6 +1610,46 @@ def monthly_report():
     sheets = write_report_sheets(workbook, reports, monthly=True)
     period = start if start == end else f"{start}_{end}"
     return send_workbook(workbook, f"TDL_月報_{period}.xlsx", sheets)
+
+
+@app.get("/monthly-kpi")
+def monthly_kpi():
+    if not admin():
+        abort(403)
+    try:
+        start, end = month_range(monthly=True)
+    except ValueError as error:
+        abort(400, str(error))
+
+    with db() as conn:
+        status = " AND deleted=0" if "deleted" in user_columns(conn) else ""
+        people = {
+            row["name"]: (row["display"] or row["name"], [])
+            for row in conn.execute(f"SELECT name, display FROM users WHERE role='staff'{status}")
+        }
+    for report, data in accessible_reports():
+        activity = report_activity_date(report, data)
+        if activity is None or not start <= activity.isoformat()[:7] <= end:
+            continue
+        owner = report["owner"]
+        _, entries = people.setdefault(owner, (report["owner_display"] or owner, []))
+        entries.append(WorkEntry(
+            report["id"], activity, report["updated"], calendar_date(data[FOLLOW_UP_DATE]), data,
+        ))
+    if not people:
+        return page("<section><h2>沒有可產生月報的人員</h2><a href=\"/\">返回總覽</a></section>"), 404
+
+    year, month = map(int, end.split("-"))
+    cutoff = min(datetime.date(year, month, monthrange(year, month)[1]), datetime.datetime.now(TAIPEI).date())
+    ordered = [people[name] for name in sorted(people, key=str.casefold)]
+    result = io.BytesIO()
+    write_kpi_presentation(result, ordered, start, end, cutoff)
+    result.seek(0)
+    period = start if start == end else f"{start}_{end}"
+    return send_file(
+        result, download_name=f"TDL_KPI月報_{period}.pptx", as_attachment=True,
+        mimetype="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    )
 
 
 if __name__ == "__main__":

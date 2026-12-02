@@ -2,5 +2,6 @@
 !app.py
 !drive_store.py
 !excel_import.py
+!kpi_report.py
 !report_layout.xltx
 !requirements.txt
