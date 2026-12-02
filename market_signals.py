@@ -1,164 +1,188 @@
-"""Read public demand indicators. No customer or project data is sent to the sources."""
+"""Source market observations from public industry releases and datasets."""
 
 import csv
 import io
 import logging
 import re
 import time
-import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, datetime
 from math import isfinite
 from threading import Lock
-from urllib.parse import unquote, urljoin, urlsplit
-from zipfile import BadZipFile, ZipFile
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from lxml import etree, html
-from openpyxl import load_workbook
-from openpyxl.utils.exceptions import InvalidFileException
 
 
-SERVER = "伺服器／資料中心"
-NETWORK = "網通"
-POWER = "電源／儲能"
-AUTO = "車用電子"
-MOF_LIST = "https://www.mof.gov.tw/multiplehtml/384fb3077bb349ea973e7fc6f13b6974?categoryCode=STAT_EXP"
-MOF_SEED = "https://service.mof.gov.tw/public/Data/statistic/trade/news/11510/表4.xlsx"
-FRED = "https://fred.stlouisfed.org"
-ALLOWED_HOSTS = {"www.mof.gov.tw", "service.mof.gov.tw", "fred.stlouisfed.org"}
-MAX_RESPONSE = 768 * 1024
-RETRYABLE = (
-    requests.RequestException, ValueError, KeyError, TypeError, IndexError,
-    BadZipFile, InvalidFileException, etree.LxmlError,
-)
+AI_SERVER = "AI 伺服器"
+POWER = "電源"
+RENEWABLE = "新能源"
+AUTO = "車用"
+OPTICAL = "光模塊"
+CONSUMER = "消費性電子"
+
+DELL_PRESS = "https://investors.delltechnologies.com/news-events/press-releases"
+EMBER_EV_CSV = "https://files.ember-energy.org/public-downloads/transport/outputs/monthly_ev_sales.csv"
+EMBER_PAGE = "https://ember-energy.org/data/monthly-ev-sales-data/"
+IDC_TRACKER = "https://www.idc.com/promo/smartphone-market-share/"
+ALLOWED_HOSTS = {"investors.delltechnologies.com", "files.ember-energy.org", "www.idc.com"}
+QUARTERS = {"First": 1, "Second": 2, "Third": 3, "Fourth": 4}
+RETRYABLE = (requests.RequestException, ValueError, KeyError, TypeError, IndexError, etree.LxmlError)
 
 
 @dataclass(frozen=True)
 class MarketSignal:
     application: str
-    period: date
-    indicator: str
-    change: float
+    evidence: str
     publisher: str
+    source_date: date
     url: str
-    cached: bool = False
+    declined: bool = False
+    fallback: bool = False
 
 
+# Dated public releases also serve as evidence when an update source is temporarily unavailable.
 BASELINE = (
-    MarketSignal(SERVER, date(2026, 10, 1), "台灣電腦及附屬單元出口額", 67.5, "台灣財政部", MOF_SEED),
-    MarketSignal(NETWORK, date(2026, 10, 1), "台灣交換器及路由器出口額", 132.2, "台灣財政部", MOF_SEED),
-    MarketSignal(POWER, date(2026, 10, 1), "美國電氣設備、家電及零組件新訂單", 6.1, "美國 Census Bureau／FRED", FRED + "/series/A35SNO"),
-    MarketSignal(AUTO, date(2026, 10, 1), "美國汽車及零件新訂單", 10.3, "美國 Census Bureau／FRED", FRED + "/series/AMVPNO"),
+    MarketSignal(
+        AI_SERVER, "Dell FY2027 Q3 AI 訂單 602 億美元（單一廠商）", "Dell", date(2026, 11, 24),
+        DELL_PRESS + "/detail/1665/dell-technologies-delivers-third-quarter-fiscal-2027-financial-results",
+    ),
+    MarketSignal(
+        POWER, "高階供電規格升級，HVDC 導入受標準及認證影響", "TrendForce", date(2026, 11, 26),
+        "https://www.trendforce.com.tw/research/download/RP261126PF",
+    ),
+    MarketSignal(
+        RENEWABLE, "IEA 預估 2026–2031 年全球新增再生能源約 4,800 GW", "IEA", date(2026, 11, 6),
+        "https://www.iea.org/reports/renewables-2026/executive-summary",
+    ),
+    MarketSignal(
+        AUTO, "2026 Q3 全球新能源車銷量 579 萬輛，年增 7.6%", "TrendForce", date(2026, 11, 26),
+        "https://www.trendforce.com.tw/presscenter/news/20261126-13322.html",
+    ),
+    MarketSignal(
+        OPTICAL, "2027 年可插拔光模塊營收估年增 76%，1.6T 占 56%", "TrendForce", date(2026, 11, 2),
+        "https://www.trendforce.com.tw/presscenter/news/20261102-13289.html",
+    ),
+    MarketSignal(
+        CONSUMER, "2026 Q3 全球智慧手機出貨年減 21.2%", "IDC", date(2026, 11, 27), IDC_TRACKER, True,
+    ),
 )
 
 
-def download_public(url):
+def download_public(url, max_bytes=768 * 1024):
     target = urlsplit(url)
     if target.scheme != "https" or target.netloc not in ALLOWED_HOSTS:
-        raise ValueError("Unexpected market data source")
+        raise ValueError("Unexpected market source")
     with requests.get(url, timeout=(3, 4), allow_redirects=False, stream=True) as response:
         if response.status_code != 200:
             raise ValueError(f"Market source HTTP {response.status_code}")
         payload = bytearray()
-        for chunk in response.iter_content(32 * 1024):
+        for chunk in response.iter_content(64 * 1024):
             payload.extend(chunk)
-            if len(payload) > MAX_RESPONSE:
-                raise ValueError("Market source response is too large")
+            if len(payload) > max_bytes:
+                raise ValueError("Market source exceeds size limit")
     return bytes(payload)
 
 
-def mof_monthly_table(as_of):
-    listing = html.fromstring(download_public(MOF_LIST))
-    releases = []
-    for link in listing.xpath("//a[@href]"):
-        title = "".join(link.text_content().split())
-        match = re.fullmatch(r"(\d{2,3})年(\d{1,2})月海關進出口貿易初步統計", title)
-        if match:
-            year, month = map(int, match.groups())
-            period = date(year + 1911, month, 1)
-            if period <= as_of:
-                releases.append((period, urljoin(MOF_LIST, link.get("href"))))
-    if not releases:
-        raise ValueError("No monthly customs release found")
-    period, release = max(releases)
-    document = html.fromstring(download_public(release))
-    tables = [
-        urljoin(release, link.get("href")) for link in document.xpath("//a[@href]")
-        if unquote(urlsplit(link.get("href")).path).endswith("/表4.xlsx")
-    ]
-    if not tables:
-        raise ValueError("Customs indicator workbook not found")
-    return period, tables[0], download_public(tables[0])
+def document(url):
+    return html.fromstring(download_public(url))
 
 
-def parse_mof_rates(payload, period):
-    # Bound the uncompressed size before openpyxl reads the public workbook.
-    with ZipFile(io.BytesIO(payload)) as archive:
-        if sum(part.file_size for part in archive.infolist()) > 4 * 1024 * 1024:
-            raise ValueError("Customs workbook is too large")
-    book = load_workbook(io.BytesIO(payload), read_only=True, data_only=True, keep_links=False)
-    try:
-        rows = list(book.worksheets[0].iter_rows(max_row=72, max_col=34, values_only=True))
-    finally:
-        book.close()
-    header, units = rows[3], rows[5]
-    columns = [header.index(label) + 1 for label in ("電腦及其附屬單元", "交換器及路由器")]
-    if any(units[column] != "年增率" for column in columns):
-        raise ValueError("Unexpected customs indicator units")
-    roc_year = period.year - 1911
-    values = None
-    in_year = False
-    for row in rows[6:]:
-        key = "".join(unicodedata.normalize("NFKC", str(row[0] or "")).split())
-        if key == f"{roc_year}年{period.month}月" or (in_year and key == f"{period.month}月"):
-            values = row
-            break
-        if re.match(r"\d+年", key):
-            in_year = key.startswith(f"{roc_year}年")
-    if values is None:
-        raise ValueError("Customs indicator month not found")
-    rates = tuple(float(values[column]) for column in columns)
-    if not all(isfinite(rate) for rate in rates):
-        raise ValueError("Missing customs growth rates")
-    return rates
+def element_text(element):
+    return " ".join(element.text_content().split())
 
 
-def customs_signals(as_of):
-    period, url, payload = mof_monthly_table(as_of)
-    rates = parse_mof_rates(payload, period)
-    return [replace(seed, period=period, change=rate, url=url) for seed, rate in zip(BASELINE[:2], rates)]
-
-
-def parse_fred_change(content, series, as_of):
-    values = {}
-    for row in csv.DictReader(io.StringIO(content.decode("utf-8-sig"))):
-        sample = row[series]
-        if sample in ("", "."):
+def dell_orders(as_of):
+    candidates = []
+    for link in document(DELL_PRESS).xpath("//a[contains(@href, '/press-releases/detail/')]"):
+        title = element_text(link)
+        quarter = re.fullmatch(r"Dell Technologies Delivers (First|Second|Third|Fourth) Quarter(?: and Full Year)? Fiscal (20\d{2}) Financial Results", title)
+        if quarter is None:
             continue
-        period = date.fromisoformat(row["observation_date"])
-        amount = float(sample)
-        if period <= as_of and isfinite(amount) and amount > 0:
-            values[period] = amount
-    latest = max(values)
-    previous = latest.replace(year=latest.year - 1)
-    return latest, 100 * (values[latest] / values[previous] - 1)
+        container = next((node for node in link.iterancestors() if "media-body" in node.get("class", "").split()), None)
+        observed = re.search(r"\b[A-Z][a-z]{2} \d{1,2}, 20\d{2}\b", element_text(container)) if container is not None else None
+        if observed:
+            published = datetime.strptime(observed[0], "%b %d, %Y").date()
+            if published <= as_of:
+                candidates.append((published, urljoin(DELL_PRESS, link.get("href")), quarter[2], QUARTERS[quarter[1]]))
+    published, url, fiscal_year, quarter = max(candidates)
+    body = element_text(document(url))
+    order = re.search(r"AI backlog after booking \$([\d.]+) billion (?:of|in) orders", body, re.I)
+    if order is None:
+        order = re.search(r"booked \$([\d.]+) billion in AI(?:[- ]server)? orders", body, re.I)
+    if order is None:
+        raise ValueError("Dell did not publish a comparable AI order figure")
+    billions = float(order[1])
+    if not isfinite(billions) or billions <= 0:
+        raise ValueError("Invalid order figure")
+    return MarketSignal(
+        AI_SERVER, f"Dell FY{fiscal_year} Q{quarter} AI 訂單 {billions * 10:g} 億美元（單一廠商）", "Dell", published, url,
+    )
 
 
-def fred_signals(as_of, seed, series):
-    content = download_public(f"{FRED}/graph/fredgraph.csv?id={series}")
-    period, change = parse_fred_change(content, series, as_of)
-    return [replace(seed, period=period, change=change)]
+def parse_ember_ev(content, as_of):
+    matches = []
+    for row in csv.DictReader(io.StringIO(content.decode("utf-8-sig"))):
+        if (row["Area"], row["Data frequency"], row["Drivetrain"]) != ("World", "Monthly", "Electric vehicle (BEV+PHEV)"):
+            continue
+        period = date.fromisoformat(row["Date"])
+        if period > as_of or not row["Registrations YoY change (%)"]:
+            continue
+        count = int(row["Registrations"])
+        annual_change = float(row["Registrations YoY change (%)"])
+        if isfinite(annual_change) and count > 0:
+            matches.append((period, count, annual_change))
+    return max(matches)
 
 
-def _fetch(task, as_of):
-    fetcher, parameters = task
+def electric_vehicle_demand(as_of):
+    period, count, annual_change = parse_ember_ev(download_public(EMBER_EV_CSV, 14 * 1024 * 1024), as_of)
+    direction = "增" if annual_change >= 0 else "減"
+    return MarketSignal(
+        AUTO, f"{period:%Y-%m} 全球純電與插混掛牌 {count / 10000:.0f} 萬輛，年{direction} {abs(annual_change):.1f}%",
+        "Ember", period, EMBER_PAGE, annual_change < 0,
+    )
+
+
+def parse_idc_phone_tracker(root, as_of):
+    release_tag = root.xpath('//meta[@property="article:modified_time"]/@content')
+    published = date.fromisoformat(release_tag[0][:10])
+    if published > as_of:
+        raise ValueError("IDC publication date is in the future")
+    title = next((element_text(element) for element in root.xpath("//h1") if re.search(r"\bQ[1-4]\s+20\d{2}\b", element_text(element))), "")
+    quarter = re.search(r"\bQ([1-4])\s+(20\d{2})\b", title)
+    if quarter is None or "shipment" not in title.lower():
+        raise ValueError("IDC shipment quarter not found")
+    for table in root.xpath("//table"):
+        if "year-over-year" not in element_text(table).lower():
+            continue
+        for row in table.xpath(".//tr"):
+            cells = [element_text(cell) for cell in row.xpath("./td|./th")]
+            if len(cells) >= 6 and cells[0].lower() == "total":
+                value = re.fullmatch(r"([+−-]?\d+(?:\.\d+)?)\s*%", cells[-1])
+                if value:
+                    change = float(value[1].replace("−", "-"))
+                    return published, quarter[2], quarter[1], change
+    raise ValueError("IDC global shipment change not found")
+
+
+def consumer_shipments(as_of):
+    published, year, quarter, change = parse_idc_phone_tracker(document(IDC_TRACKER), as_of)
+    direction = "增" if change >= 0 else "減"
+    return MarketSignal(
+        CONSUMER, f"{year} Q{quarter} 全球智慧手機出貨年{direction} {abs(change):.1f}%",
+        "IDC", published, IDC_TRACKER, change < 0,
+    )
+
+
+def _fetch(fetcher, as_of):
     try:
-        return fetcher(as_of, *parameters)
+        return fetcher(as_of)
     except RETRYABLE as error:
-        logging.getLogger(__name__).info("Market data could not be refreshed: %s", type(error).__name__)
-        return []
+        logging.getLogger(__name__).info("Market source %s unavailable: %s", fetcher.__name__, type(error).__name__)
+        return None
 
 
 _cache_lock = Lock()
@@ -173,22 +197,27 @@ def current_market_signals(as_of):
     with _cache_lock:
         if _date == as_of and time.monotonic() < _refresh_at:
             return _selection
-        tasks = [
-            (customs_signals, ()), (fred_signals, (BASELINE[2], "A35SNO")), (fred_signals, (BASELINE[3], "AMVPNO")),
-        ]
-        with ThreadPoolExecutor(max_workers=len(tasks)) as workers:
-            sources = list(workers.map(lambda task: _fetch(task, as_of), tasks))
-        fresh = {signal.application: signal for source in sources for signal in source}
-        selected = []
+        refreshers = {AI_SERVER: dell_orders, AUTO: electric_vehicle_demand, CONSUMER: consumer_shipments}
+        with ThreadPoolExecutor(max_workers=len(refreshers)) as workers:
+            results = list(workers.map(lambda fetcher: _fetch(fetcher, as_of), refreshers.values()))
+        live = dict(zip(refreshers, results))
+        chosen = []
         for seed in BASELINE:
-            signal = fresh.get(seed.application)
+            if seed.application not in refreshers:
+                if seed.source_date <= as_of:
+                    chosen.append(seed)
+                continue
+            fresh = live[seed.application]
             prior = _available.get(seed.application)
-            candidates = [record for record in (seed, prior, signal) if record and record.period <= as_of]
-            if candidates:
-                newest = max(candidates, key=lambda record: (record.period, record is signal))
-                _available[seed.application] = newest
-                selected.append(replace(newest, cached=newest is not signal))
-        _selection = tuple(selected)
+            # Only compare observations from the same dynamic source.
+            if fresh and (prior is None or fresh.source_date >= prior.source_date):
+                _available[seed.application] = fresh
+                chosen.append(fresh)
+            elif prior and prior.source_date <= as_of:
+                chosen.append(replace(prior, fallback=True))
+            elif seed.source_date <= as_of:
+                chosen.append(replace(seed, fallback=True))
+        _selection = tuple(chosen)
         _date = as_of
-        _refresh_at = time.monotonic() + (900 if any(not source for source in sources) else 14400)
+        _refresh_at = time.monotonic() + (900 if any(record is None for record in results) else 14400)
         return _selection

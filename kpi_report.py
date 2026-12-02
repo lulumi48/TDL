@@ -19,7 +19,7 @@ from pptx.exc import PackageNotFoundError
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
-from market_signals import AUTO, NETWORK, POWER, SERVER
+from market_signals import AI_SERVER, AUTO, CONSUMER, OPTICAL, POWER, RENEWABLE
 
 FONT = "Microsoft JhengHei"
 INK = "25292A"
@@ -40,23 +40,29 @@ PROJECT_LABELS = {
     "fae/客訴": "FAE/客訴", "fae客訴": "FAE/客訴", "客訴": "FAE/客訴",
 }
 IMPORTANT_LIMIT = 4
+SERVER = "伺服器／資料中心"
+NETWORK = "一般網通"
 APPLICATION_TERMS = (
-    (SERVER, r"伺服器|服务器|資料中心|數據中心|数据中心|\b(?:server|data[ -]?cent(?:er|re)|bbu|hpc)\b"),
+    (AI_SERVER, r"(?:ai|gpu)[ -]*(?:伺服器|服务器|server|機櫃|机柜|rack|資料中心|数据中心|data[ -]?center)|ai[ -]*(?:加速器|訓練|训练|推論|推理)|\b(?:nvl72|nvl144|gb200|gb300|hgx|dgx)\b"),
+    (OPTICAL, r"光模[組组塊块]|光[收接][發发]模[組组塊块]|光收[發发]器|矽光子|硅光子|光[引]擎|\b(?:optical[ -](?:transceiver|module)|cpo|lpo|npo)\b"),
+    (SERVER, r"伺服器|服务器|資料中心|數據中心|数据中心|\b(?:server|data[ -]?cent(?:er|re)|hpc)\b"),
     (NETWORK, r"網通|网通|交換器|交换机|路由器|基地台|光通訊|光通信|\b(?:router|ethernet|pon|telecom)\b"),
-    (AUTO, r"車[用載規]|车[用载规]|汽車|汽车|電動車|电动车|\b(?:bev|phev|ev|automotive|aec[- ]?q\d+)\b"),
+    (AUTO, r"車[用載規]|车[用载规]|汽車|汽车|電動車|电动车|新能源[車车]|\b(?:bev|phev|ev|automotive|aec[- ]?q\d+)\b"),
     ("工業／自動化", r"工業|工业|機器人|机器人|自動化|自动化|\b(?:ipc|plc|robotics?)\b"),
-    ("消費電子", r"消費性|消費電子|消费电子|筆電|筆記型電腦|手机|手機|平板電腦|穿戴|\b(?:notebook|laptop|smartphone|tablet|atx)\b"),
+    (CONSUMER, r"消費性|消費電子|消费电子|消费性|筆電|筆記型電腦|手机|手機|平板電腦|穿戴|\b(?:notebook|laptop|smartphone|tablet|atx)\b"),
     ("醫療", r"醫療|医疗|醫電|\bmedical\b"),
-    (POWER, r"儲能|储能|逆變器|逆变器|光伏|太陽能|太阳能|\b(?:ess|inverter)\b"),
+    (RENEWABLE, r"新能源(?![汽車车])|儲能|储能|逆變器|逆变器|光伏|太陽能|太阳能|風電|风电|\b(?:bess|ess|inverter)\b"),
 )
 APPLICATION_PATTERNS = tuple((label, re.compile(pattern)) for label, pattern in APPLICATION_TERMS)
-GENERIC_POWER = re.compile(r"電源|电源|\b(?:psu|ups|dc[ -/]*dc)\b")
+POWER_TERMS = re.compile(r"電源|电源|供電|供电|功率轉換|\b(?:psu|ups|bbu|hvdc|ac[ -/]*dc|dc[ -/]*dc)\b")
 ADOPTION_STAGES = {"已導入", "已量產", "入bom"}
 APPLICATION_ACTIONS = {
-    SERVER: "與客戶確認伺服器電源的功率密度、溫升與驗證日期。",
-    NETWORK: "核對交換器、路由器平台的規格確認及送樣時程。",
-    POWER: "確認電源及儲能案的效率、可靠度與驗證條件。",
-    AUTO: "核對車用規格、可靠度要求與客戶認證時程。",
+    AI_SERVER: "確認 AI 機櫃功耗、磁性元件密度及驗證時程。",
+    POWER: "核對效率、溫升及 HVDC 或高頻供電規格。",
+    RENEWABLE: "核對儲能及逆變器的功率、壽命與認證。",
+    AUTO: "核對車規可靠度、送樣與平台認證時程。",
+    OPTICAL: "確認 800G／1.6T 平台的尺寸、功耗與送樣時程。",
+    CONSUMER: "核對拉貨、成本目標及新品導入時程。",
 }
 
 
@@ -225,8 +231,12 @@ def classify_application(entries):
         )
         if score:
             scores[label] = score
+    if AI_SERVER in scores:
+        scores.pop(SERVER, None)
+    if OPTICAL in scores:
+        scores.pop(NETWORK, None)
     if not scores:
-        if any(GENERIC_POWER.search(normalized(entry.data[field])) for entry in entries for field, _ in field_weights):
+        if any(POWER_TERMS.search(normalized(entry.data[field])) for entry in entries for field, _ in field_weights):
             return POWER
         return "未分類"
     highest = max(scores.values())
@@ -433,8 +443,8 @@ def department_table(slide, widths, headers, values, number_columns, y=3.03):
     return data_table(slide, 0.92, y, widths, [0.45] + [0.47] * len(values), rows, 15, number_columns)
 
 
-def department_footnote(slide, text):
-    text_box(slide, 0.92, 6.64, 11.77, 0.26, text, 11, MUTED)
+def department_footnote(slide, text, y=6.64):
+    text_box(slide, 0.92, y, 11.77, 0.25, text, 11, MUTED)
 
 
 def percent(numerator, denominator):
@@ -529,10 +539,8 @@ def add_application_analysis(deck, sample, period, projects, groups):
 
 
 def market_follow_up(signal, group):
-    if not group:
-        return "本期無對應專案。向業務確認近期詢價或規格需求。"
-    if signal.change < 0:
-        return "核對現有專案的客戶時程與送樣需求是否有變。"
+    if signal.declined and group:
+        return "核對客戶拉貨、庫存與送樣時程是否有變。"
     return APPLICATION_ACTIONS[signal.application]
 
 
@@ -542,35 +550,36 @@ def add_market_analysis(deck, sample, period, as_of, market, applications):
         text_box(slide, 0.92, 2.0, 11.77, 0.56, "目前無可用的公開市場指標。", 18, MUTED)
         return
     by_application = dict(applications)
-    rows = [("應用方向", "外部需求指標", "本期部門案件", "建議核對事項")]
+    rows = [("產業方向", "產業資料與來源", "本期專案", "建議核對事項")]
     notes = []
     for signal in market:
         group = by_application.get(signal.application, [])
-        period_label = signal.period.isoformat()[:7]
-        freshness = "（備用資料）" if signal.cached else ""
-        result = f"{signal.indicator} {signal.change:+.1f}%"
+        date_label = signal.source_date.strftime("%Y-%m" if signal.publisher == "Ember" else "%Y-%m-%d")
+        freshness = "（備用）" if signal.fallback else ""
+        citation = f"{signal.publisher}　{date_label}{freshness}"
         rows.append((
-            signal.application, f"{result}\n{period_label}　{signal.publisher}{freshness}",
-            f"{len(group)} 個專案\n{overdue(group)} 個逾期", market_follow_up(signal, group),
+            signal.application, f"{signal.evidence}\n{citation}",
+            f"{len(group)} 件\n逾期 {overdue(group)} 件", market_follow_up(signal, group),
         ))
         notes.append(
-            f"{signal.application}\n{result}（與上年同月比較）\n"
-            f"指標月份 {period_label}　{signal.publisher}{freshness}\n{signal.url}"
+            f"{signal.application}\n{signal.evidence}\n{citation}\n{signal.url}"
         )
     table = data_table(
-        slide, 0.92, 1.73, (1.95, 4.36, 1.82, 3.64), [0.48] + [1.04] * len(market), rows, 14,
+        slide, 0.92, 1.65, (1.67, 4.90, 1.42, 3.78), [0.40] + [0.73] * len(market), rows, 13.5,
     )
     for index, signal in enumerate(market, 1):
         citation = table.cell(index, 1).text_frame.paragraphs[-1].runs[0]
         citation.hyperlink.address = signal.url
     department_footnote(
-        slide, f"市場資料檢核日 {as_of:%Y/%m/%d}。增減為年比。出口額與新訂單是產業指標，建議需向客戶確認。",
+        slide, f"產業資料整理日 {as_of:%Y/%m/%d}。各列標示發布日或資料月份，實績、預測與技術動向的口徑各異。", y=6.75,
     )
     slide.notes_slide.notes_text_frame.text = "\n\n".join([
-        "內部案件依月報月份統計。外部指標採來源各自最新可取得的期間，與內部月份可不同。",
-        "美國訂單數據為季節調整後名目金額。台灣出口為名目美元統計。這些品類涵蓋本表應用以外的產品。",
-        "標為備用資料的列使用最近一次可用或隨系統核對的公開數值。",
+        "內部案件按所選月份及每案主要應用統計。一般伺服器與一般網通按各自應用統計。",
+        "匯出時會定期重新讀取 Dell、Ember 與 IDC。其他方向列出已核對的產業報告及日期。備用資料採最近一次可用資料或已核對的公開資料。",
+        "Dell 訂單為單一廠商實績。IEA 為再生能源裝置容量預測。光模塊為可插拔產品的營收預測。智慧手機為消費性電子的一個子市場。",
         *notes,
+        "AI 伺服器補充展望。TrendForce 於 2026-12-01 下修 2027 年出貨成長展望，並指出供電及管制可能影響後續建置時程。\n"
+        "https://www.trendforce.com.tw/research/download/RP261201HE",
     ])
 
 
