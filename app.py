@@ -11,6 +11,7 @@ import unicodedata
 from collections import Counter, OrderedDict
 from copy import copy
 from functools import cache
+from hashlib import sha256
 from math import ceil
 from pathlib import Path
 from uuid import uuid4
@@ -18,7 +19,10 @@ from zoneinfo import ZoneInfo
 
 import click
 import openpyxl
-from flask import Flask, abort, g, redirect, render_template_string, request, send_file, session, url_for
+from flask import (
+    Flask, abort, flash, g, get_flashed_messages, redirect, render_template_string,
+    request, send_file, session, url_for,
+)
 from PIL import Image
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -90,6 +94,12 @@ REPORT_STATES = ("草稿", "完成")
 LEGACY_REPORT_STATES = {"待審核": "完成", "已核准": "完成", "退回": "草稿"}
 FAILED_LOGINS = OrderedDict()
 PASSWORD_HASH_METHOD = "pbkdf2:sha256:1000000"
+INVITE_LIFETIME = datetime.timedelta(hours=24)
+ACCOUNT_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.\-]{2,63}"
+INVITE_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS registration_invites "
+    "(digest TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)"
+)
 
 
 def hash_password(password):
@@ -100,6 +110,7 @@ DUMMY_HASH = hash_password(secrets.token_urlsafe(24))
 
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, display TEXT, password TEXT, role TEXT)",
+    INVITE_SCHEMA,
     "CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, owner TEXT, data TEXT, state TEXT, comment TEXT, source TEXT, updated TEXT)",
     "CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, report INTEGER, actor TEXT, stamp TEXT, data TEXT, state TEXT, comment TEXT)",
     "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)",
@@ -271,7 +282,7 @@ def guard():
     g.csp_nonce = secrets.token_urlsafe(18)
     if request.endpoint == "health":
         return
-    if request.endpoint != "login" and not session.get("user"):
+    if request.endpoint not in ("login", "register") and not session.get("user"):
         return redirect("/login")
     if "csrf" not in session:
         session["csrf"] = secrets.token_hex(24)
@@ -294,6 +305,23 @@ def getreport(i):
  if not r or (not admin() and r['owner']!=session['user']): abort(404)
  return r
 TOKEN='<input type="hidden" name="csrf" value="{{session.csrf}}">'
+
+LOGIN_TEMPLATE = """
+<section style="max-width:420px;margin:50px auto">
+  <h2>使用者登入</h2>
+  {% for message in messages %}<p role="status">{{message}}</p>{% endfor %}
+  <form method="post">
+    """ + TOKEN + """
+    <label>帳號<input name="name" autocomplete="username" maxlength="64" required></label>
+    <label>密碼<input type="password" name="password" autocomplete="current-password" maxlength="256" required></label>
+    {% if error %}<p role="alert">{{error}}</p>{% endif %}
+    <button>登入</button>
+    <a href="{{url_for('register')}}" style="margin-left:12px">新增帳號</a>
+  </form>
+</section>
+"""
+
+
 @app.route('/login',methods=['GET','POST'])
 def login():
  error=''
@@ -308,7 +336,10 @@ def login():
   if count >= 8:
    abort(429)
   with db() as c:
-   u = c.execute('SELECT * FROM users WHERE name=?', (name,)).fetchone()
+   u = c.execute(
+    "SELECT * FROM users WHERE name IN (?, ?) ORDER BY name = ? DESC LIMIT 1",
+    (name, name.lower(), name),
+   ).fetchone()
   if len(password) <= 256 and check_password_hash(u['password'] if u else DUMMY_HASH, password) and u:
    FAILED_LOGINS.pop(limit_key, None)
    session.clear()
@@ -320,7 +351,99 @@ def login():
   if len(FAILED_LOGINS) > 4096:
    FAILED_LOGINS.popitem(last=False)
   error='帳號或密碼錯誤'
- return page('<section style="max-width:420px;margin:50px auto"><h2>使用者登入</h2><form method="post">'+TOKEN+'<label>帳號<input name="name" autocomplete="username" maxlength="64" required></label><label>密碼<input type="password" name="password" autocomplete="current-password" maxlength="256" required></label><button>登入</button><p>{{error}}</p></form></section>',error=error)
+ return page(LOGIN_TEMPLATE, error=error, messages=get_flashed_messages())
+
+
+REGISTRATION_TEMPLATE = """
+<section style="max-width:460px;margin:50px auto">
+  <h2>新增帳號</h2>
+  <p>請向管理員索取一次性邀請碼。</p>
+  <form method="post">
+    """ + TOKEN + """
+    <label>邀請碼<input name="invite" maxlength="32" autocapitalize="none" spellcheck="false" required></label>
+    <label>姓名<input name="display" value="{{display}}" autocomplete="name" maxlength="64" required></label>
+    <label>帳號
+      <input name="name" value="{{name}}" autocomplete="username" autocapitalize="none" spellcheck="false"
+        pattern="{{account_pattern}}" minlength="3" maxlength="64" aria-describedby="username-help" required>
+    </label>
+    <p id="username-help" class="muted">使用 3 至 64 個英文字母、數字、點、底線或連字號，開頭須為英文字母或數字。</p>
+    <label>密碼<input type="password" name="password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+    <label>確認密碼<input type="password" name="confirm_password" autocomplete="new-password" minlength="12" maxlength="256" required></label>
+    <p class="muted">密碼至少 12 個字元。</p>
+    {% if error %}<p role="alert">{{error}}</p>{% endif %}
+    <button>建立帳號</button>
+    <a href="{{url_for('login')}}" style="margin-left:12px">返回登入</a>
+  </form>
+</section>
+"""
+
+
+class RegistrationError(ValueError):
+    pass
+
+
+def register_user(name, display, password, confirmation, invite):
+    if not re.fullmatch(ACCOUNT_PATTERN, name):
+        raise RegistrationError("請依照格式輸入帳號。")
+    if not 1 <= len(display) <= 64 or any(unicodedata.category(char).startswith("C") for char in display):
+        raise RegistrationError("請輸入有效姓名，最多 64 個字元。")
+    if not 12 <= len(password) <= 256:
+        raise RegistrationError("密碼長度須為 12 至 256 個字元。")
+    if password != confirmation:
+        raise RegistrationError("兩次輸入的密碼不一致。")
+    invalid_invite = "邀請碼無效、已使用或已過期，請向管理員索取新的邀請碼。"
+    if not re.fullmatch(r"[A-Za-z0-9_-]{32}", invite):
+        raise RegistrationError(invalid_invite)
+    digest = sha256(invite.encode()).hexdigest()
+    with db() as conn:
+        # Existing deployments create this table when the admin first issues an invitation.
+        ready = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='registration_invites'"
+        ).fetchone()
+        if not ready or not conn.execute(
+            "SELECT 1 FROM registration_invites WHERE digest=? AND expires_at>?",
+            (digest, int(time.time())),
+        ).fetchone():
+            raise RegistrationError(invalid_invite)
+
+    with db(write=True) as conn:
+        used = conn.execute(
+            "DELETE FROM registration_invites WHERE digest=? AND expires_at>?",
+            (digest, int(time.time())),
+        )
+        if used.rowcount != 1:
+            raise RegistrationError(invalid_invite)
+        if conn.execute("SELECT 1 FROM users WHERE name=? COLLATE NOCASE", (name,)).fetchone():
+            raise RegistrationError("此帳號已有人使用，請換一個帳號。")
+        conn.execute(
+            "INSERT INTO users(name, display, password, role) VALUES (?, ?, ?, 'staff')",
+            (name.lower(), display, hash_password(password)),
+        )
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if session.get("user"):
+        return redirect(url_for("home"))
+    name = display = error = ""
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        display = request.form.get("display", "").strip()
+        try:
+            register_user(
+                name, display, request.form.get("password", ""),
+                request.form.get("confirm_password", ""), request.form.get("invite", "").strip(),
+            )
+        except RegistrationError as problem:
+            error = str(problem)
+        else:
+            flash("帳號已建立，請使用新帳號登入。")
+            return redirect(url_for("login"))
+    return page(
+        REGISTRATION_TEMPLATE, name=name[:64], display=display[:64], error=error, account_pattern=ACCOUNT_PATTERN,
+    ), (400 if error else 200)
+
+
 @app.post('/logout')
 def logout(): session.clear();return redirect('/login')
 @app.route('/password',methods=['GET','POST'])
@@ -353,6 +476,67 @@ def search_key(value):
 def matches(query, values):
     haystack = " ".join(search_key(str(value or "")) for value in values)
     return all(term in haystack for term in search_key(query).split())
+
+
+USERS_TEMPLATE = """
+<h1>使用者清單</h1>
+<section>
+  <h2>邀請新使用者</h2>
+  <p>將一次性邀請碼交給新使用者，有效期限為 24 小時。</p>
+  <form method="post">
+    """ + TOKEN + """
+    <button>產生邀請碼</button>
+  </form>
+  {% if invite %}
+    <label>新產生的邀請碼<input value="{{invite}}" readonly></label>
+    <p role="status">有效至 {{expires_at.strftime('%Y/%m/%d %H:%M')}}（台灣時間）。請先複製邀請碼。</p>
+  {% endif %}
+</section>
+<section style="overflow:auto">
+  <form method="get">
+    <label>搜尋帳號或姓名<input name="q" value="{{query}}" maxlength="64"></label>
+    <button>搜尋</button>
+  </form>
+  <p>共 {{users|length}} 位使用者</p>
+  {% if users %}
+    <table>
+      <thead><tr><th scope="col">帳號</th><th scope="col">姓名</th><th scope="col">權限</th></tr></thead>
+      <tbody>
+        {% for user in users %}
+          <tr><td>{{user.name}}</td><td>{{user.display}}</td><td>{{'管理員' if user.role == 'admin' else '一般使用者'}}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  {% endif %}
+</section>
+"""
+
+
+@app.route("/users", methods=["GET", "POST"])
+def users():
+    if not admin():
+        abort(403)
+    invite = expires_at = None
+    if request.method == "POST":
+        invite = secrets.token_urlsafe(24)
+        issued_at = datetime.datetime.now(TAIPEI)
+        expires_at = issued_at + INVITE_LIFETIME
+        with db(write=True) as conn:
+            conn.execute(INVITE_SCHEMA)
+            conn.execute("DELETE FROM registration_invites WHERE expires_at<=?", (int(issued_at.timestamp()),))
+            conn.execute(
+                "INSERT INTO registration_invites(digest, expires_at) VALUES (?, ?)",
+                (sha256(invite.encode()).hexdigest(), int(expires_at.timestamp())),
+            )
+    with db() as conn:
+        accounts = conn.execute(
+            "SELECT name, display, role FROM users ORDER BY name COLLATE NOCASE"
+        ).fetchall()
+    query = request.args.get("q", "")[:64]
+    return page(
+        USERS_TEMPLATE, users=[account for account in accounts if matches(query, (account["name"], account["display"]))],
+        query=query, invite=invite, expires_at=expires_at,
+    )
 
 
 def accessible_reports():
@@ -413,6 +597,7 @@ def next_follow_ups(reports, today):
 
 HOME_TEMPLATE = """
 <h1>{{'部門總覽' if admin else '個人工作報告'}}</h1>
+{% if admin %}<p><a class="btn" href="{{url_for('users')}}">使用者清單</a></p>{% endif %}
 <section aria-labelledby="follow-up-title" style="overflow:auto">
   <h2 id="follow-up-title">下階段追蹤日期</h2>
   {% if follow_ups %}
