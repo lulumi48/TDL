@@ -22,6 +22,7 @@ DRIVE_API = "https://www.googleapis.com/drive/v3/files"
 UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
 SQLITE_MIME = "application/vnd.sqlite3"
 FOLDER_MIME = "application/vnd.google-apps.folder"
+MARKET_SNAPSHOT_KEY = "tdlMarketProjectDatabase"
 
 
 class StorageUnavailable(RuntimeError):
@@ -122,7 +123,27 @@ class Database:
             self.attachment_folder = response.json()["id"]
         return self.attachment_folder
 
-    def save_attachment(self, name, mime_type, content):
+    def market_snapshot_id(self):
+        try:
+            response = self.http.get(
+                DRIVE_API,
+                params={
+                    "q": (f"trashed = false and 'me' in owners and appProperties has "
+                          f"{{ key='{MARKET_SNAPSHOT_KEY}' and value='{self.file_id}' }}"),
+                    "fields": "files(id),nextPageToken", "pageSize": 2,
+                },
+                timeout=(4, 8),
+            )
+            response.raise_for_status()
+            parts = response.json()
+            files = parts["files"]
+            if len(files) > 1 or parts.get("nextPageToken"):
+                raise StorageUnavailable("Multiple market project snapshots on Drive.")
+            return files[0]["id"] if files else None
+        except (RequestException, GoogleAuthError, KeyError, ValueError):
+            raise StorageUnavailable("Could not locate the market project snapshot on Drive.") from None
+
+    def save_attachment(self, name, mime_type, content, *, app_properties=None):
         if not self.file_id:
             directory = self.path.parent / "attachments"
             directory.mkdir(mode=0o700, exist_ok=True)
@@ -134,6 +155,8 @@ class Database:
 
         try:
             info = {"name": name, "mimeType": mime_type, "parents": [self.attachments_folder()]}
+            if app_properties:
+                info["appProperties"] = app_properties
             session = self.http.post(
                 UPLOAD_API,
                 params={"uploadType": "resumable", "fields": "id"},

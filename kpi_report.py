@@ -6,13 +6,18 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from io import BytesIO
 from typing import Optional
 from zipfile import BadZipFile
 
 from lxml.etree import XMLSyntaxError
+from openpyxl import load_workbook
+from openpyxl.styles import Font as WorkbookFont
 from pptx import Presentation
+from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
+from pptx.enum.chart import XL_CHART_TYPE, XL_LABEL_POSITION, XL_MARKER_STYLE
 from pptx.enum.shapes import PP_PLACEHOLDER
 from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
 from pptx.exc import PackageNotFoundError
@@ -20,6 +25,7 @@ from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
 from market_signals import AI_SERVER, AUTO, CONSUMER, OPTICAL, POWER, RENEWABLE
+from market_project import SECTORS
 
 FONT = "Microsoft JhengHei"
 INK = "25292A"
@@ -313,6 +319,7 @@ def text_box(slide, x, y, width, height, value, size, color=TEXT, bold=False, al
     frame = box.text_frame
     frame.margin_left = frame.margin_right = frame.margin_top = frame.margin_bottom = 0
     format_frame(frame, value, size, color, bold, align)
+    return box
 
 
 def data_table(slide, x, y, widths, row_heights, rows, size, number_columns=()):
@@ -544,7 +551,7 @@ def market_follow_up(signal, group):
     return APPLICATION_ACTIONS[signal.application]
 
 
-def add_market_analysis(deck, sample, period, as_of, market, applications):
+def add_market_analysis(deck, sample, period, as_of, market, applications, market_project):
     slide = person_slide(deck, sample, "部門研發 KPI 月報", period, "市場需求對照")
     if not market:
         text_box(slide, 0.92, 2.0, 11.77, 0.56, "目前無可用的公開市場指標。", 18, MUTED)
@@ -580,10 +587,142 @@ def add_market_analysis(deck, sample, period, as_of, market, applications):
         *notes,
         "AI 伺服器補充展望。TrendForce 於 2026-12-01 下修 2027 年出貨成長展望，並指出供電及管制可能影響後續建置時程。\n"
         "https://www.trendforce.com.tw/research/download/RP261201HE",
+        (f"市場分析專案最近查核日 {market_project.checked_on:%Y/%m/%d}。研究摘要與圖表見簡報末段。\n"
+         f"{market_project.overview_url}" if market_project else "本次未能讀取市場分析專案的同步資料。"),
     ])
 
 
-def write_kpi_presentation(output, people, start, end, cutoff, template, market, as_of):
+class MarketChartData(CategoryChartData):
+    def __init__(self, title, unit, points, source):
+        values = [value for _, value in points]
+        precision = min(10, max(0, max(-Decimal(str(value)).normalize().as_tuple().exponent for value in values)))
+        format_code = "#,##0" + ("." + "0" * precision if precision else "")
+        if unit == "%":
+            format_code += '"%"'
+        super().__init__(number_format=format_code)
+        self.categories = [label for label, _ in points]
+        self.add_series(f"{title}（{unit}）", values)
+        self.points = points
+        self.source = source
+
+    @property
+    def xlsx_blob(self):
+        workbook = load_workbook(BytesIO(super().xlsx_blob))
+        sheet = workbook.active
+        sheet["A1"] = "類別或期間"
+        sheet["B1"].data_type = "s"
+        sheet["B1"].hyperlink = None
+        for row, (label, _) in enumerate(self.points, 2):
+            category = sheet.cell(row, 1, label)
+            category.data_type = "s"
+            category.hyperlink = None
+        sheet.cell(len(self.points) + 3, 1, f"來源：{self.source}").data_type = "s"
+        for row in sheet.iter_rows():
+            for cell in row:
+                cell.font = WorkbookFont(name=FONT, bold=cell.row == 1)
+        sheet.column_dimensions["A"].width = 25
+        sheet.column_dimensions["B"].width = 32
+        result = BytesIO()
+        workbook.save(result)
+        return result.getvalue()
+
+
+def market_value_chart(slide, x, y, width, height, title, unit, points, source, trend=False):
+    data = MarketChartData(title, unit, points, source)
+    chart = slide.shapes.add_chart(
+        XL_CHART_TYPE.LINE_MARKERS if trend else XL_CHART_TYPE.COLUMN_CLUSTERED,
+        Inches(x), Inches(y), Inches(width), Inches(height), data,
+    ).chart
+    chart.has_legend = False
+    chart.has_title = False
+    chart.font.name = FONT
+    chart.font.size = Pt(12)
+    for axis in (chart.category_axis, chart.value_axis):
+        axis.tick_labels.font.name = FONT
+        axis.tick_labels.font.size = Pt(11)
+        axis.tick_labels.font.color.rgb = RGBColor.from_string(MUTED)
+    chart.value_axis.tick_labels.number_format = '#,##0.##"%"' if unit == "%" else "General"
+    values = [value for _, value in points]
+    if min(values) >= 0:
+        chart.value_axis.minimum_scale = 0
+    if max(values) <= 0:
+        chart.value_axis.maximum_scale = 0 if min(values) < 0 else 1
+    if chart.value_axis.has_major_gridlines:
+        chart.value_axis.major_gridlines.format.line.color.rgb = RGBColor.from_string("E2E2E2")
+    series = chart.series[0]
+    if trend:
+        series.format.line.color.rgb = RGBColor.from_string(ACCENT)
+        series.marker.style = XL_MARKER_STYLE.CIRCLE
+        series.marker.size = 6
+        series.marker.format.fill.solid()
+        series.marker.format.fill.fore_color.rgb = RGBColor.from_string(ACCENT)
+    else:
+        series.format.fill.solid()
+        series.format.fill.fore_color.rgb = RGBColor.from_string(ACCENT)
+    if len(points) <= 8:
+        plot = chart.plots[0]
+        plot.has_data_labels = True
+        labels = plot.data_labels
+        labels.number_format = data.number_format
+        labels.font.name = FONT
+        labels.font.size = Pt(12)
+        labels.font.color.rgb = RGBColor.from_string(INK)
+        labels.position = XL_LABEL_POSITION.ABOVE if trend else XL_LABEL_POSITION.OUTSIDE_END
+
+
+def market_link(slide, x, y, width, label, url):
+    link = text_box(slide, x, y, width, 0.25, label, 11, MUTED)
+    link.text_frame.paragraphs[0].runs[0].hyperlink.address = url
+
+
+def add_market_project(deck, sample, period, project, applications, as_of):
+    slide = person_slide(deck, sample, "部門研發 KPI 月報", period, "六大市場專案件數")
+    classified = dict(applications)
+    points = tuple((name, len(classified.get(POWER if name == "電源轉換" else name, []))) for name in SECTORS)
+    market_value_chart(slide, 0.92, 1.65, 11.77, 4.55, "去重專案件數", "件", points, f"TDL 研發工作報告 {period}")
+    department_footnote(slide, "單位為件。依每案主要應用統計，其他應用及未分類案件列於應用分析。", y=6.45)
+    if project is None:
+        department_footnote(slide, "市場分析專案同步資料暫時無法讀取。市場需求對照仍提供公開產業資料。", y=6.77)
+        return
+    freshness = "（最近一次同步，已超過兩週）" if (as_of - project.checked_on).days > 14 else ""
+    market_link(slide, 0.92, 6.77, 11.77, f"市場分析專案　查核日 {project.checked_on:%Y/%m/%d}{freshness}", project.overview_url)
+
+    for sector in project.sectors:
+        for start in range(0, max(len(sector.metrics), 1), 2):
+            metrics = sector.metrics[start:start + 2]
+            slide = person_slide(deck, sample, "市場分析專案", period, sector.name)
+            if start == 0:
+                text_box(slide, 0.92, 1.62, 11.77, 0.33, sector.topic, 19, INK, True)
+                text_box(slide, 0.92, 2.02, 11.77, 0.84, sector.summary, 16, TEXT)
+            if not metrics:
+                text_box(slide, 0.92, 3.35, 11.77, 0.42, "目前研究頁提供技術動向，數值待原廠資料確認。", 16, MUTED)
+            for index, metric in enumerate(metrics):
+                width = 5.68 if len(metrics) == 2 else 10.1
+                x = 0.92 + 6.09 * index
+                y = 3.01 if start == 0 else 1.63
+                height = 1.98 if start == 0 else 3.36
+                label = f"{metric.title}（{metric.unit}）"
+                text_box(slide, x, y, width, 0.57, label, 16, INK, True)
+                credit = f"{metric.evidence}　{metric.publisher}"
+                if metric.source_date:
+                    credit += f"　{metric.source_date:%Y/%m/%d}"
+                market_value_chart(
+                    slide, x, y + 0.55, width, height, metric.title, metric.unit, metric.points,
+                    f"{credit}　{metric.source_url}　{metric.condition}", trend=metric.kind == "trend",
+                )
+                market_link(slide, x, 5.61, width, credit, metric.source_url)
+                text_box(slide, x, 5.91, width, 0.53, metric.condition, 11, MUTED)
+            if start == 0:
+                text_box(slide, 0.92, 6.45, 11.77, 0.26, clip(f"研發追蹤　{sector.action}", 78), 12, TEXT)
+            market_link(slide, 0.92, 6.8, 11.77, f"{sector.name}研究頁　查核日 {project.checked_on:%Y/%m/%d}", sector.page_url)
+            slide.notes_slide.notes_text_frame.text = "\n\n".join([
+                f"{sector.topic}\n{sector.summary}\n{sector.action}", sector.page_url,
+                *(f"{metric.title}（{metric.unit}）\n{metric.evidence} {metric.publisher}\n"
+                  f"{metric.condition}\n{metric.source_url}" for metric in metrics),
+            ])
+
+
+def write_kpi_presentation(output, people, start, end, cutoff, template, market, as_of, *, market_project=None):
     deck, sample = open_kpi_template(template)
     source_slide_ids = list(deck.slides._sldIdLst)
     deck.core_properties.title = "TDL 研發 KPI 月報"
@@ -594,11 +733,12 @@ def write_kpi_presentation(output, people, start, end, cutoff, template, market,
     add_project_analysis(deck, sample, period, projects, cutoff)
     add_customer_analysis(deck, sample, period, projects, names, types)
     add_application_analysis(deck, sample, period, projects, applications)
-    add_market_analysis(deck, sample, period, as_of, market, applications)
+    add_market_analysis(deck, sample, period, as_of, market, applications, market_project)
     for person, entries in people:
         summary = summarize(entries, cutoff)
         add_overview(deck, sample, person, period, summary, cutoff)
         add_important(deck, sample, person, period, summary)
+    add_market_project(deck, sample, period, market_project, applications, as_of)
     for slide_id in source_slide_ids:
         deck.part.drop_rel(slide_id.rId)
         deck.slides._sldIdLst.remove(slide_id)
