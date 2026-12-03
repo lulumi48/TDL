@@ -77,8 +77,11 @@ def parse_metric(metric, checked_on):
     if not 1 <= len(points) <= 16 or len({label for label, _ in points}) != len(points):
         raise ValueError("A metric needs 1–16 distinct chart categories.")
     kind = metric["kind"]
-    if kind not in ("comparison", "trend") or (kind == "trend" and len(points) < 2):
-        raise ValueError("Use comparison, or trend with at least two ordered periods.")
+    if kind not in ("comparison", "trend", "composition") or (kind == "trend" and len(points) < 2):
+        raise ValueError("Use comparison, trend with ordered periods, or composition of a stated total.")
+    if kind == "composition" and (not 2 <= len(points) <= 8 or any(value < 0 for _, value in points)
+                                  or not any(value > 0 for _, value in points)):
+        raise ValueError("A composition needs 2–8 nonnegative parts with a positive total.")
     evidence = metric["evidence"]
     if evidence not in EVIDENCE_TYPES:
         raise ValueError("Choose a supported market evidence type.")
