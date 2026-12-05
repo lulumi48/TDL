@@ -74,6 +74,7 @@ FOLLOW_UP_DATE = "下階段追蹤日期"
 TAIPEI = ZoneInfo("Asia/Taipei")
 EDIT_FIELDS = [field for field in FIELDS if field != "圖"]
 EXCEL_FIELDS = [field for field in EDIT_FIELDS if field != "負責人員"]
+RICH_FIELDS = ("專案內容", "進度說明")
 SALES = tuple(dict.fromkeys(name.strip() for name in os.environ.get("TDL_SALES", "").split(",") if name.strip()))
 if PRODUCTION and not SALES:
     raise RuntimeError("Set TDL_SALES to the comma-separated sales roster.")
@@ -528,6 +529,71 @@ def report_values(data):
     pictures = [item["name"] for item in attachments if item["kind"] == "image"]
     values["圖"] = "\n".join(filter(None, [values["圖"], *pictures]))
     return values
+
+
+def report_newlines(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def rich_text_runs(runs, text):
+    if not isinstance(runs, list) or len(runs) > 3000 or not isinstance(text, str):
+        return []
+    cleaned = []
+    for run in runs:
+        if not isinstance(run, dict) or not isinstance(run.get("text"), str):
+            return []
+        value = report_newlines(run["text"])
+        if not value:
+            continue
+        style = {flag: True for flag in ("bold", "italic", "underline") if run.get(flag) is True}
+        color = run.get("color")
+        if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+            style["color"] = color.lower()
+        cleaned.append({"text": value, **style})
+    if "".join(run["text"] for run in cleaned) != report_newlines(text):
+        return []
+    return cleaned if any(len(run) > 1 for run in cleaned) else []
+
+
+def report_rich_text(data):
+    stored = data.get("_rich_text")
+    if not isinstance(stored, dict):
+        return {}
+    fields = {}
+    for field in RICH_FIELDS:
+        runs = rich_text_runs(stored.get(field), data.get(field, ""))
+        if runs:
+            fields[field] = runs
+    return fields
+
+
+def set_report_rich_text(data, fields):
+    if fields:
+        data["_rich_text"] = fields
+    else:
+        data.pop("_rich_text", None)
+
+
+def update_report_fields(data, form):
+    data.update({key: form[key] for key in EXCEL_FIELDS if key in form})
+    for field in RICH_FIELDS:
+        if field in form:
+            data[field] = report_newlines(data[field])
+    styling = report_rich_text(data)
+    for field in RICH_FIELDS:
+        key = "rich_" + field
+        if field not in form or key not in form:
+            continue
+        try:
+            runs = json.loads(form[key]) if form[key] else []
+        except (ValueError, RecursionError):
+            runs = []
+        cleaned = rich_text_runs(runs, data[field])
+        if cleaned:
+            styling[field] = cleaned
+        else:
+            styling.pop(field, None)
+    set_report_rich_text(data, styling)
 
 
 def search_key(value):
@@ -1023,20 +1089,71 @@ EDIT_TEMPLATE = """
 .report-images {display:flex; flex-wrap:wrap; gap: .75rem; padding:0; list-style:none}
 .report-images a {display:grid; gap:.35rem; width:min(160px, 100%); overflow-wrap:anywhere}
 .report-images img {width:100%; height:104px; object-fit:contain; border-radius:.4rem; background:#eef3f8}
+.rich-field {grid-column:1/-1}
+.rich-toolbar {display:flex; flex-wrap:wrap; align-items:center; gap:.3rem; padding:.42rem; border:1px solid #cbd5e1; border-radius:5px 5px 0 0; background:#f6f9fc}
+.rich-toolbar[hidden] {display:none}
+.rich-toolbar button, .rich-toolbar select {width:auto; min-height:36px; padding:.3rem .65rem; border:1px solid #cbd5e1; background:white; color:#18324b; font:inherit}
+.rich-toolbar button {min-width:40px}
+.rich-toolbar button:hover, .rich-toolbar button[aria-pressed="true"] {background:#deedf9; border-color:#245d98}
+.rich-area {min-height:100px; padding:9px; white-space:pre-wrap; overflow-wrap:anywhere; border:1px solid #cbd5e1; border-radius:5px; color:#18324b}
+.rich-area[contenteditable="true"] {border-top:0; border-radius:0 0 5px 5px; background:white}
+.rich-area:focus-visible {outline:2px solid #245d98; outline-offset:-2px}
 </style>
+{% macro rich_value(field) -%}
+  {%- for run in rich_text.get(field, []) -%}
+    {%- if run.color %}<span style="color:{{run.color}}">{% endif -%}
+    {%- if run.bold %}<strong>{% endif -%}
+    {%- if run.italic %}<em>{% endif -%}
+    {%- if run.underline %}<u>{% endif -%}
+    {{- run.text -}}
+    {%- if run.underline %}</u>{% endif -%}
+    {%- if run.italic %}</em>{% endif -%}
+    {%- if run.bold %}</strong>{% endif -%}
+    {%- if run.color %}</span>{% endif -%}
+  {%- else -%}
+    {{- d.get(field, '') -}}
+  {%- endfor -%}
+{%- endmacro %}
 <section>
   <h2>工作報告 {{i or '新增'}}</h2>
   <p>{{current_state}}　{{r.source if r else ''}}</p>
   {% if error %}<p role="alert">{{error}}</p>{% endif %}
   {% if notice %}<p role="status">{{notice}}</p>{% endif %}
   <form method="post" enctype="multipart/form-data">
-    """ + TOKEN + """
+    """ + TOKEN + r"""
     {% if r %}<input type="hidden" name="revision" value="{{r.updated}}">{% endif %}
     <div class="grid">
     {% for k in fields %}
-      <label {% if k in ['專案內容','進度說明','備註'] %}style="grid-column:1/-1"{% endif %}>
+      {% if k in rich_fields %}
+        <div class="rich-field" {% if editable %}data-rich-field{% endif %}>
+          <label id="rich-label-{{loop.index}}" for="plain-{{loop.index}}">{{k}}</label>
+          {% if editable %}
+            <textarea id="plain-{{loop.index}}" name="{{k}}">
+{{d.get(k,'')}}</textarea>
+            <input type="hidden" name="rich_{{k}}" value="{{rich_text.get(k, [])|tojson|forceescape}}" disabled>
+            <div class="rich-toolbar" role="group" aria-label="{{k}}格式" hidden>
+              <button type="button" data-format="bold" aria-label="粗體" title="粗體" aria-pressed="false"><strong>B</strong></button>
+              <button type="button" data-format="italic" aria-label="斜體" title="斜體" aria-pressed="false"><em>I</em></button>
+              <button type="button" data-format="underline" aria-label="底線" title="底線" aria-pressed="false"><u>U</u></button>
+              <select aria-label="文字顏色">
+                <option value="" disabled selected>文字顏色</option>
+                <option value="#18324b">預設色</option>
+                <option value="#a51d2d">深紅</option>
+                <option value="#a34a00">橘色</option>
+                <option value="#216346">綠色</option>
+                <option value="#174ea6">藍色</option>
+                <option value="#633b8a">紫色</option>
+                <option value="#434b57">深灰</option>
+              </select>
+              <button type="button" data-format="removeFormat">清除格式</button>
+            </div>
+          {% endif %}
+          <div class="rich-area" role="textbox" aria-multiline="true" aria-labelledby="rich-label-{{loop.index}}" {% if editable %}hidden{% else %}aria-readonly="true"{% endif %}>{{rich_value(k)}}</div>
+        </div>
+      {% else %}
+      <label {% if k == '備註' %}style="grid-column:1/-1"{% endif %}>
         {{k}}
-        {% if k in ['專案內容','進度說明','備註'] %}
+        {% if k == '備註' %}
           <textarea name="{{k}}" {% if not editable %}readonly{% endif %}>{{d.get(k,'')}}</textarea>
         {% elif k in dropdowns and editable %}
           {% set current = d.get(k, '') %}
@@ -1056,6 +1173,7 @@ EDIT_TEMPLATE = """
           <input name="{{k}}" value="{{d.get(k,'')}}" {% if k=='客戶類型' %}list="types"{% endif %} {% if not editable or k=='負責人員' %}readonly{% endif %}>
         {% endif %}
       </label>
+      {% endif %}
     {% endfor %}
     </div>
     <datalist id="types">{% for t in types %}<option value="{{t}}">{% endfor %}</datalist>
@@ -1121,6 +1239,117 @@ EDIT_TEMPLATE = """
 </section>
 {% if editable %}
 <script nonce="{{g.csp_nonce}}">
+const editorBlocks = new Set(["DIV", "P"]);
+const editorMarks = ["bold", "italic", "underline", "color"];
+const defaultTextColor = "#18324b";
+
+function readEditor(editor) {
+  const runs = [];
+  function append(text, style = {}) {
+    if (!text) return;
+    const last = runs.at(-1);
+    if (last && editorMarks.every(mark => last[mark] === style[mark])) last.text += text;
+    else runs.push({text, ...style});
+  }
+  function marks(element) {
+    const css = getComputedStyle(element);
+    const result = {};
+    if (Number(css.fontWeight) >= 600) result.bold = true;
+    if (css.fontStyle === "italic") result.italic = true;
+    for (let node = element; node !== editor; node = node.parentElement) {
+      if (getComputedStyle(node).textDecorationLine.includes("underline")) {
+        result.underline = true;
+        break;
+      }
+    }
+    const rgb = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(css.color);
+    if (rgb) {
+      const color = "#" + rgb.slice(1).map(part => Number(part).toString(16).padStart(2, "0")).join("");
+      if (color !== defaultTextColor) result.color = color;
+    }
+    return result;
+  }
+  function walk(element) {
+    let started = false;
+    let previousBlock = false;
+    for (const child of element.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE && !child.data) continue;
+      const block = editorBlocks.has(child.nodeName);
+      if (started && (block || previousBlock)) append("\n");
+      if (child.nodeType === Node.TEXT_NODE) append(child.data, marks(element));
+      else if (child.nodeName === "BR") {
+        // Browsers use a trailing BR to keep the caret visible on the final line.
+        if (child.nextSibling) append("\n");
+      } else if (child.nodeType === Node.ELEMENT_NODE) walk(child);
+      else continue;
+      started = true;
+      previousBlock = block;
+    }
+  }
+  walk(editor);
+  return runs;
+}
+
+for (const field of document.querySelectorAll("[data-rich-field]")) {
+  const editor = field.querySelector(".rich-area");
+  const toolbar = field.querySelector(".rich-toolbar");
+  const textarea = field.querySelector("textarea");
+  const rich = field.querySelector("input[type=hidden]");
+  const colorMenu = toolbar.querySelector("select");
+  const actions = [...toolbar.querySelectorAll("[data-format]")];
+  const commands = [...actions.map(button => button.dataset.format), "foreColor", "insertText"];
+  if (!document.queryCommandSupported || !commands.every(command => document.queryCommandSupported(command))) continue;
+  let range;
+
+  function remember() {
+    const selection = window.getSelection();
+    if (!selection.rangeCount || !editor.contains(selection.anchorNode) || !editor.contains(selection.focusNode)) return;
+    range = selection.getRangeAt(0).cloneRange();
+    for (const button of actions) {
+      if (button.hasAttribute("aria-pressed")) button.setAttribute("aria-pressed", document.queryCommandState(button.dataset.format));
+    }
+  }
+  function sync() {
+    const runs = readEditor(editor);
+    textarea.value = runs.map(run => run.text).join("");
+    rich.value = runs.some(run => editorMarks.some(mark => run[mark])) ? JSON.stringify(runs) : "";
+  }
+  function format(command, value = null) {
+    editor.focus();
+    if (range && editor.contains(range.commonAncestorContainer)) {
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    document.execCommand(command, false, value);
+    sync();
+    remember();
+  }
+
+  editor.contentEditable = "true";
+  editor.hidden = false;
+  toolbar.hidden = false;
+  textarea.hidden = true;
+  rich.disabled = false;
+  field.querySelector("label").addEventListener("click", event => { event.preventDefault(); editor.focus(); });
+  document.addEventListener("selectionchange", remember);
+  editor.addEventListener("input", sync);
+  editor.addEventListener("compositionend", sync);
+  editor.addEventListener("paste", event => {
+    event.preventDefault();
+    document.execCommand("insertText", false, event.clipboardData.getData("text/plain"));
+  });
+  editor.addEventListener("drop", event => event.preventDefault());
+  for (const button of actions) {
+    button.addEventListener("mousedown", event => event.preventDefault());
+    button.addEventListener("click", () => format(button.dataset.format));
+  }
+  colorMenu.addEventListener("change", () => {
+    format("foreColor", colorMenu.value);
+    colorMenu.selectedIndex = 0;
+  });
+}
+
 for (const zone of document.querySelectorAll(".drop-zone")) {
   const input = zone.querySelector("input");
   const status = document.getElementById(input.getAttribute("aria-describedby"));
@@ -1207,6 +1436,7 @@ def fill_excel_fields(data, row):
         else:
             messages.append("Excel 的下階段追蹤日期無法辨識，請手動選擇日期。")
     data.update(values)
+    set_report_rich_text(data, report_rich_text(data))
     notes = " ".join(messages)
     return f"已從「{row.sheet}」第 {row.number} 列帶入 {len(values)} 個欄位。確認後可儲存草稿或提交報告。 {notes}".strip()
 
@@ -1243,7 +1473,7 @@ def edit(i):
         if action in ("save", "submit", "import_excel", "apply_excel") and editable:
             if OPENING_DATE not in request.form and "日期" in request.form:
                 data[OPENING_DATE] = request.form["日期"]
-            data.update({key: request.form[key] for key in EXCEL_FIELDS if key in request.form})
+            update_report_fields(data, request.form)
         if action in ("import_excel", "apply_excel") and editable:
             revision = report["updated"] if report else None
             if report and request.form.get("revision") != revision:
@@ -1295,6 +1525,7 @@ def edit(i):
     attachments = data.get("_attachments", [])
     return page(
         EDIT_TEMPLATE, i=i, r=report, d=data, fields=EDIT_FIELDS, editable=editable,
+        rich_fields=RICH_FIELDS, rich_text=report_rich_text(data),
         current_state=current_state, report_state=report_state, hist=history,
         types=json.loads(types[0]) if types else [],
         dropdowns=DROPDOWNS, original_options=original_options, follow_up_field=FOLLOW_UP_DATE,
