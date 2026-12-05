@@ -3,6 +3,7 @@
 import datetime
 import io
 import os
+import re
 import unicodedata
 from dataclasses import dataclass
 from xml.etree.ElementTree import ParseError
@@ -40,6 +41,26 @@ ALIASES = {
     "備註": ("備考", "附註", "Remarks", "Note"),
 }
 
+# Match specific product names and abbreviations. Short codes must be separate from other model letters and numbers.
+CUSTOMER_TYPES = {
+    "A/D電源(含ATX)": r"(?:a[ /-]*d|ac[ /-]*dc)\s*[電电]源|交直流[電电]源|(?<![a-z0-9])(?:a[ /-]+d|ac[ /-]*dc|atx(?:\s*\d+(?:\.\d+)?)?)(?![a-z0-9])",
+    "AI/伺服器": r"伺服器|服务器|資料中心|数据中心|(?<![a-z0-9])(?:servers?|data[ -]?cent(?:er|re)s?)(?![a-z0-9])",
+    "BBU": r"電池備援|电池备援|備援電池|备援电池|(?<![a-z0-9])(?:bbu|battery backup units?)(?![a-z0-9])",
+    "記憶體(DDR)": r"記憶體|记忆体|內存|内存|(?<![a-z0-9])(?:lp)?ddr[2-6]?x?(?![a-z0-9])",
+    "顯示卡(VGA)": r"顯示卡|显示卡|顯卡|显卡|(?<![a-z0-9])(?:vga|graphics cards?)(?![a-z0-9])",
+    "筆記型電腦(NB)": r"筆記型電腦|笔记型电脑|筆記本|笔记本|筆電|笔电|(?<![a-z0-9])(?:nb|laptops?|notebooks?)(?![a-z0-9])",
+    "工業電腦(IPC)": r"工業電腦|工业电脑|工控[機机]|工控電腦|工控电脑|(?<![a-z0-9])(?:ipc|industrial (?:pcs?|computers?))(?![a-z0-9])",
+    "網通電源(POE)": r"網通電源|网通电源|(?:網路|网络|乙太網路|以太网)供[電电]|(?<![a-z0-9])(?:poe|power over ethernet)(?![a-z0-9])",
+    "車用電子(Automotive)": r"車用|车用|車載|车载|車規|车规|汽車電子|汽车电子|(?<![a-z0-9])(?:automotive|vehicle electronics)(?![a-z0-9])",
+    "電源模塊(Power Module)": r"[電电]源模[塊块組组]|(?<![a-z0-9])(?:power[ -]*modules?|dc[ /-]*dc[ -]*modules?)(?![a-z0-9])",
+    "馬達控制(含變頻器)": r"馬達控制|马达控制|電機控制|电机控制|變頻器|变频器|(?<![a-z0-9])(?:vfd|motor (?:control|drives?))(?![a-z0-9])",
+    "儲能電源": r"[儲储]能|(?<![a-z0-9])(?:b?ess|energy storage)(?![a-z0-9])",
+    "光模塊": r"光模[塊块組组]|光收[發发]器|光收[發发]模[塊块組组]|(?<![a-z0-9])(?:optical (?:transceivers?|modules?)|sfp(?:28)?|qsfp(?:28|56|dd)?|osfp)(?![a-z0-9])",
+    "其他": r"^(?:其他|其它|others?)(?:類型|类型)?$",
+}
+CUSTOMER_TYPE_OPTIONS = tuple(CUSTOMER_TYPES)
+CUSTOMER_TYPE_PATTERNS = tuple((option, re.compile(pattern)) for option, pattern in CUSTOMER_TYPES.items())
+
 
 class ExcelImportError(ValueError):
     pass
@@ -61,6 +82,17 @@ class ExcelRow:
 def label_key(value):
     value = unicodedata.normalize("NFKC", str(value or "")).casefold()
     return "".join(character for character in value if character.isalnum())
+
+
+CUSTOMER_TYPE_KEYS = {label_key(option): option for option in CUSTOMER_TYPE_OPTIONS}
+
+
+def customer_type_matches(value):
+    text = " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+    exact = CUSTOMER_TYPE_KEYS.get(label_key(text))
+    if exact:
+        return (exact,)
+    return tuple(option for option, pattern in CUSTOMER_TYPE_PATTERNS if pattern.search(text))
 
 
 def cell_text(value):

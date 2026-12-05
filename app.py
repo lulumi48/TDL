@@ -31,7 +31,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from drive_store import Database, StorageUnavailable
-from excel_import import ExcelImportError, parse_excel
+from excel_import import CUSTOMER_TYPE_OPTIONS, ExcelImportError, customer_type_matches, parse_excel
 from kpi_report import KpiTemplateError, WorkEntry, write_kpi_presentation
 from market_project import parse_market_project
 from market_signals import current_market_signals
@@ -83,11 +83,7 @@ DROPDOWNS = {
     "專案類別": ("FAE", "研發", "PM", "FAE/客訴"),
     "業務": SALES,
     "客戶狀態": ("未導入", "已導入", "送樣中", "已量產"),
-    "客戶類型": (
-        "A/D電源(含ATX)", "AI/伺服器", "BBU", "記憶體(DDR)", "顯示卡(VGA)",
-        "筆記型電腦(NB)", "工業電腦(IPC)", "網通電源(POE)", "車用電子(Automotive)",
-        "電源模塊(Power Module)", "馬達控制(含變頻器)", "儲能電源", "光模塊", "其他",
-    ),
+    "客戶類型": CUSTOMER_TYPE_OPTIONS,
     "執行狀態": ("已完成", "未完成", "暫停開發"),
     "工程": ("蘇州廠", "東莞廠", "台北廠"),
 }
@@ -1675,7 +1671,25 @@ def read_excel_preview(report_id, revision, token):
 def fill_excel_fields(data, row):
     values = row.values.copy()
     messages = []
+    supplied_type = values.pop("客戶類型", "")
+    matches = customer_type_matches(supplied_type)
+    from_project = not matches and not data.get("客戶類型")
+    if from_project:
+        description = " ".join(values.get(field, "") for field in ("專案名稱", "專案內容"))
+        matches = customer_type_matches(description)
+    if len(matches) == 1:
+        values["客戶類型"] = matches[0]
+        if from_project:
+            messages.append(f"已依專案名稱或內容帶入客戶類型「{matches[0]}」，請核對。")
+        elif search_key(supplied_type) != search_key(matches[0]):
+            messages.append(f"已依 Excel 填寫內容對應至客戶類型「{matches[0]}」，請核對。")
+    elif matches:
+        messages.append(f"客戶類型可能是{'、'.join(matches)}，請手動選擇。")
+    elif supplied_type and supplied_type != data.get("客戶類型"):
+        messages.append("Excel 的「客戶類型」不在選單中，請手動選擇。")
     for field, options in DROPDOWNS.items():
+        if field == "客戶類型":
+            continue
         supplied = values.pop(field, "")
         if supplied:
             match = next((option for option in options if search_key(option) == search_key(supplied)), None)
