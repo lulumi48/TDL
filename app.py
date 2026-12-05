@@ -25,6 +25,7 @@ from flask import (
     Flask, abort, flash, g, get_flashed_messages, redirect, render_template_string,
     request, send_file, session, url_for,
 )
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 from PIL import Image
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -123,7 +124,7 @@ DUMMY_HASH = hash_password(secrets.token_urlsafe(24))
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS users(name TEXT PRIMARY KEY, display TEXT, password TEXT, role TEXT)",
     INVITE_SCHEMA,
-    "CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, owner TEXT, data TEXT, state TEXT, comment TEXT, source TEXT, updated TEXT)",
+    "CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, owner TEXT, data TEXT, state TEXT, comment TEXT, source TEXT, updated TEXT, trashed_at TEXT, trash_revision TEXT)",
     "CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, report INTEGER, actor TEXT, stamp TEXT, data TEXT, state TEXT, comment TEXT)",
     "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)",
 )
@@ -131,6 +132,21 @@ SCHEMA = (
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds")
+
+
+def report_columns(conn):
+    return {column["name"] for column in conn.execute("PRAGMA table_info(reports)")}
+
+
+def active_reports(conn):
+    return "reports.trashed_at IS NULL" if "trashed_at" in report_columns(conn) else "1=1"
+
+
+def add_report_trash_columns(conn):
+    existing = report_columns(conn)
+    for column in ("trashed_at", "trash_revision"):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE reports ADD COLUMN {column} TEXT")
 
 
 def user_columns(conn):
@@ -351,9 +367,11 @@ def admin():
     account = getattr(g, "account", None)
     return bool(account and account["role"] == "admin")
 def getreport(i):
- with db() as c: r=c.execute('SELECT * FROM reports WHERE id=?',(i,)).fetchone()
- if not r or (not admin() and r['owner']!=session['user']): abort(404)
- return r
+    with db() as conn:
+        report = conn.execute(f"SELECT * FROM reports WHERE id=? AND {active_reports(conn)}", (i,)).fetchone()
+    if not report or (not admin() and report["owner"] != session["user"]):
+        abort(404)
+    return report
 TOKEN='<input type="hidden" name="csrf" value="{{session.csrf}}">'
 
 LOGIN_TEMPLATE = """
@@ -815,10 +833,10 @@ def manage_user(account):
 
 def accessible_reports():
     with db() as connection:
-        query = report_export_query(connection)
+        query = report_export_query(connection) + f" WHERE {active_reports(connection)}"
         args = ()
         if not admin():
-            query += " WHERE reports.owner=?"
+            query += " AND reports.owner=?"
             args = (session["user"],)
         results = connection.execute(query + " ORDER BY reports.id DESC", args).fetchall()
     return [(row, report_values(json.loads(row["data"]))) for row in results]
@@ -877,9 +895,30 @@ def next_follow_ups(reports, today):
     return sorted(upcoming, key=lambda item: (item[0], item[1]["id"]))
 
 
-HOME_TEMPLATE = """
+REPORT_LIST_STYLE = """
+<style>
+.report-actions {display:flex; align-items:center; flex-wrap:wrap; gap:.55rem}
+.report-actions form {display:inline}
+.report-actions button {white-space:nowrap}
+.report-list-heading {display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.55rem; margin-bottom:.9rem}
+.report-list-heading h2, .report-list-heading p {margin:.15rem 0}
+.report-delete {background:#a12936}
+.report-delete:disabled {opacity:.54; cursor:default}
+.report-delete-row {background:white; border:1px solid #e1aab1; color:#a12936; padding:.37rem .65rem}
+.report-select {width:auto; min-width:18px; min-height:18px; accent-color:#245d98}
+.report-selection {white-space:nowrap}
+</style>
+"""
+
+
+HOME_TEMPLATE = REPORT_LIST_STYLE + """
 <h1>{{'部門總覽' if admin else '個人工作報告'}}</h1>
-{% if admin %}<p><a class="btn" href="{{url_for('users')}}">使用者清單</a></p>{% endif %}
+<div class="report-actions">
+  <a class="btn" href="{{url_for('edit', i=0)}}">新增報告</a>
+  <a href="{{url_for('report_trash')}}">報告回收桶</a>
+  {% if admin %}<a class="btn" href="{{url_for('users')}}">使用者清單</a>{% endif %}
+</div>
+{% for message in messages %}<p role="status">{{message}}</p>{% endfor %}
 <section aria-labelledby="follow-up-title" style="overflow:auto">
   <h2 id="follow-up-title">下階段追蹤日期</h2>
   {% if follow_ups %}
@@ -928,7 +967,6 @@ HOME_TEMPLATE = """
       <p id="report-month-note" class="muted">月份以報告的更新日期為準，未填時依序採用開案日期和系統更新時間。產生月報時，兩欄留空會使用本月。</p>
     {% endif %}
     <button>搜尋</button>
-    <a class="btn" href="{{url_for('edit', i=0)}}">新增報告</a>
     <a class="btn" href="{{url_for('edit', i=0, _anchor='excel-import')}}">匯入 Excel</a>
     <a class="btn" href="{{url_for('export', **export_filters)}}">匯出 Excel</a>
     {% if admin %}
@@ -950,19 +988,80 @@ HOME_TEMPLATE = """
     {% endif %}
   </section>
 {% endif %}
-<section style="overflow:auto">
-  <p>共 {{rr|length}} 筆</p>
+<section id="reports-list" aria-labelledby="reports-title" style="overflow:auto">
+  {% if can_manage_reports %}<form id="report-selection" method="post" action="{{url_for('delete_reports', **export_filters)}}">""" + TOKEN + """{% endif %}
+  <div class="report-list-heading">
+    <div><h2 id="reports-title">報告清單</h2><p class="muted">共 {{rr|length}} 筆</p></div>
+    {% if can_manage_reports %}
+      <div class="report-actions">
+        <span id="report-selection-count" class="report-selection" aria-live="polite" hidden></span>
+        <button type="submit" id="report-bulk-delete" class="report-delete">批量刪除</button>
+      </div>
+    {% endif %}
+  </div>
+  {% if rr %}
   <table>
-    <thead><tr><th>人員</th><th>客戶</th><th>專案</th><th>執行狀態</th><th>報告狀態</th>{% if admin %}<th>報告月份</th>{% endif %}<th>操作</th></tr></thead>
+    <thead><tr>
+      {% if can_manage_reports %}<th scope="col"><span id="report-select-all-label">選取</span><input type="checkbox" class="report-select" id="report-select-all" aria-label="全選目前清單中的個人報告" hidden></th>{% endif %}
+      <th scope="col">人員</th><th scope="col">客戶</th><th scope="col">專案</th><th scope="col">執行狀態</th><th scope="col">報告狀態</th>{% if admin %}<th scope="col">報告月份</th>{% endif %}<th scope="col">操作</th>
+    </tr></thead>
     <tbody>
       {% for r,d in rr %}
-        <tr><td>{{r.owner}}</td><td>{{d['客戶名稱']}}</td><td>{{d['專案名稱'] or d['專案內容']|truncate(65)}}</td>
-        <td>{{d['執行狀態']}}</td><td>{{report_state(r.state)}}</td>{% if admin %}<td>{{report_month(r,d)}}</td>{% endif %}<td><a href="{{url_for('edit', i=r.id)}}">查看／編輯</a></td></tr>
+        {% set title = report_title(r,d) %}
+        <tr>
+          {% if can_manage_reports %}
+            <td>{% if r.owner == session.user %}<input type="checkbox" class="report-select" name="selected" value="{{r.id}}" aria-label="選取 {{title}}（{{r.id}}）">{% endif %}</td>
+          {% endif %}
+          <td>{{r.owner}}</td><td>{{d['客戶名稱']}}</td><td>{{title}}</td>
+          <td>{{d['執行狀態']}}</td><td>{{report_state(r.state)}}</td>{% if admin %}<td>{{report_month(r,d)}}</td>{% endif %}
+          <td><div class="report-actions">
+            <a href="{{url_for('edit', i=r.id)}}">{% if r.owner != session.user %}查看{% elif report_state(r.state) == '草稿' %}編輯{% else %}查看／編輯{% endif %}</a>
+            {% if r.owner == session.user %}<button type="submit" name="single" value="{{r.id}}" class="report-delete-row" aria-label="刪除 {{title}}（{{r.id}}）">刪除</button>{% endif %}
+          </div></td>
+        </tr>
       {% endfor %}
     </tbody>
   </table>
+  {% else %}
+    <p>目前沒有符合條件的報告。</p>
+  {% endif %}
+  {% if can_manage_reports %}</form>{% endif %}
 </section>
+{% if can_manage_reports %}
+<script nonce="{{g.csp_nonce}}">
+  const list = document.getElementById("report-selection");
+  const selectAll = document.getElementById("report-select-all");
+  const selectedItems = [...list.querySelectorAll('input[name="selected"]')];
+  const countLabel = document.getElementById("report-selection-count");
+  const deleteSelected = document.getElementById("report-bulk-delete");
+  function syncReportSelection() {
+    const count = selectedItems.filter(item => item.checked).length;
+    selectAll.checked = count === selectedItems.length;
+    selectAll.indeterminate = count > 0 && count < selectedItems.length;
+    deleteSelected.disabled = count === 0;
+    countLabel.textContent = `已選取 ${count} 筆`;
+  }
+  selectAll.hidden = false;
+  countLabel.hidden = false;
+  document.getElementById("report-select-all-label").hidden = true;
+  list.addEventListener("change", event => {
+    if (event.target === selectAll) for (const item of selectedItems) item.checked = selectAll.checked;
+    syncReportSelection();
+  });
+  window.addEventListener("pageshow", syncReportSelection);
+  syncReportSelection();
+</script>
+{% endif %}
 """
+
+
+def report_title(report, data):
+    return data["專案名稱"] or str(data["專案內容"] or "")[:65] or f"工作報告 {report['id']}"
+
+
+def overview_filters(manager):
+    keys = ("q", "owner", "state", "from_month", "to_month") if manager else ("q", "state")
+    return {key: request.args[key] for key in keys if request.args.get(key)}
 
 
 @app.get("/")
@@ -978,15 +1077,165 @@ def home():
             month_error = str(error)
     reports = filter_reports(accessible, months)
     counts = {state: sum(report_state(row["state"]) == state for row, _ in reports) for state in REPORT_STATES}
-    export_keys = ("q", "owner", "state", "from_month", "to_month") if manager else ("q", "state")
     return page(
         HOME_TEMPLATE, rr=reports, counts=counts, admin=manager,
+        messages=get_flashed_messages(), report_title=report_title,
+        can_manage_reports=any(row["owner"] == session["user"] for row, _ in reports),
         customers=customer_statistics(reports) if manager else None,
         report_state=report_state, report_month=report_month, month_error=month_error,
         filter_state=LEGACY_REPORT_STATES.get(request.args.get("state"), request.args.get("state")),
-        export_filters={key: request.args[key] for key in export_keys if request.args.get(key)},
+        export_filters=overview_filters(manager),
         follow_ups=next_follow_ups(accessible, datetime.datetime.now(TAIPEI).date()),
     ), (400 if month_error else 200)
+
+
+TRASH_REVIEW_TEMPLATE = REPORT_LIST_STYLE + """
+<section aria-labelledby="delete-title" style="overflow:auto">
+  <h1 id="delete-title">確認刪除 {{rows|length}} 筆報告</h1>
+  <p>報告會移入你的回收桶，可以從回收桶還原。</p>
+  <table>
+    <thead><tr><th scope="col">報告編號</th><th scope="col">專案</th><th scope="col">客戶</th><th scope="col">報告狀態</th></tr></thead>
+    <tbody>{% for report, title, customer in rows %}
+      <tr><td>{{report.id}}</td><td>{{title}}</td><td>{{customer}}</td><td>{{report_state(report.state)}}</td></tr>
+    {% endfor %}</tbody>
+  </table>
+  <form class="report-actions" method="post" action="{{url_for('delete_reports', **filters)}}" style="margin-top:1rem">
+    """ + TOKEN + """
+    <input type="hidden" name="confirmation" value="{{confirmation}}">
+    <button class="report-delete">確認移入回收桶</button>
+    <a href="{{back}}">取消</a>
+  </form>
+</section>
+"""
+
+REPORT_TRASH_TEMPLATE = REPORT_LIST_STYLE + """
+<h1>報告回收桶</h1>
+<a href="{{url_for('home', _anchor='reports-list')}}">返回報告清單</a>
+{% for message in messages %}<p role="status">{{message}}</p>{% endfor %}
+<section style="overflow:auto">
+  {% if rows %}
+    <table>
+      <thead><tr><th scope="col">報告編號</th><th scope="col">專案</th><th scope="col">客戶</th><th scope="col">報告狀態</th><th scope="col">刪除時間（台灣）</th><th scope="col">操作</th></tr></thead>
+      <tbody>{% for report, title, customer in rows %}
+        <tr><td>{{report.id}}</td><td>{{title}}</td><td>{{customer}}</td><td>{{report_state(report.state)}}</td>
+        <td><time datetime="{{report.trashed_at}}">{{trash_time(report.trashed_at)}}</time></td>
+        <td><form method="post" class="inline" action="{{url_for('restore_report', report_id=report.id)}}">
+          """ + TOKEN + """
+          <button aria-label="還原 {{title}}（{{report.id}}）">還原</button>
+        </form></td></tr>
+      {% endfor %}</tbody>
+    </table>
+  {% else %}
+    <p>回收桶目前沒有報告。</p>
+  {% endif %}
+</section>
+"""
+
+
+def trash_display_rows(reports):
+    rows = []
+    for report in reports:
+        data = report_values(json.loads(report["data"]))
+        rows.append((report, report_title(report, data), data["客戶名稱"]))
+    return rows
+
+
+def selected_report_ids():
+    single = request.form.get("single")
+    values = [single] if single is not None else request.form.getlist("selected")
+    if any(not re.fullmatch(r"[1-9][0-9]{0,18}", value) or int(value) > 2**63 - 1 for value in values):
+        abort(400, "報告編號無效。")
+    return sorted({int(value) for value in values})
+
+
+def owned_active_reports(conn, owner, ids):
+    return [dict(row) for row in conn.execute(
+        f"SELECT * FROM reports WHERE owner=? AND {active_reports(conn)} "
+        "AND id IN (SELECT value FROM json_each(?)) ORDER BY id",
+        (owner, json.dumps(ids)),
+    )]
+
+
+def deletion_revisions(rows):
+    return [[row["id"], row["updated"], row.get("trash_revision")] for row in rows]
+
+
+@app.post("/reports/delete")
+def delete_reports():
+    filters = overview_filters(admin())
+    back = url_for("home", _anchor="reports-list", **filters)
+    owner = session["user"]
+    signer = URLSafeTimedSerializer(app.secret_key, salt="report-trash-confirmation")
+    if "confirmation" in request.form:
+        try:
+            review = signer.loads(request.form["confirmation"], max_age=30 * 60)
+        except BadSignature:
+            abort(400, "刪除確認已失效，請回總覽重新選取。")
+        if review["owner"] != owner:
+            abort(403)
+        ids = [item[0] for item in review["reports"]]
+        with db(write=True) as conn:
+            if not current_account(conn):
+                abort(403)
+            rows = owned_active_reports(conn, owner, ids)
+            if deletion_revisions(rows) != review["reports"]:
+                abort(409, "所選報告已有變更，請回總覽重新選取。")
+            add_report_trash_columns(conn)
+            conn.execute(
+                "UPDATE reports SET trashed_at=?, trash_revision=? WHERE owner=? AND trashed_at IS NULL "
+                "AND id IN (SELECT value FROM json_each(?))",
+                (now(), uuid4().hex, owner, json.dumps(ids)),
+            )
+        flash(f"已將 {len(ids)} 筆報告移入回收桶。")
+        return redirect(back, code=303)
+
+    ids = selected_report_ids()
+    if not ids:
+        flash("請先勾選要刪除的報告。")
+        return redirect(back, code=303)
+    with db() as conn:
+        rows = owned_active_reports(conn, owner, ids)
+    if len(rows) != len(ids):
+        abort(404, "部分報告已不存在或不在你的清單中。")
+    return page(
+        TRASH_REVIEW_TEMPLATE, rows=trash_display_rows(rows), report_state=report_state, filters=filters, back=back,
+        confirmation=signer.dumps({"owner": owner, "reports": deletion_revisions(rows)}),
+    )
+
+
+def trash_time(value):
+    return datetime.datetime.fromisoformat(value).astimezone(TAIPEI).strftime("%Y/%m/%d %H:%M")
+
+
+@app.get("/reports/trash")
+def report_trash():
+    with db() as conn:
+        reports = conn.execute(
+            "SELECT * FROM reports WHERE owner=? AND trashed_at IS NOT NULL ORDER BY trashed_at DESC, id DESC",
+            (session["user"],),
+        ).fetchall() if "trashed_at" in report_columns(conn) else []
+    return page(
+        REPORT_TRASH_TEMPLATE, rows=trash_display_rows(reports), report_state=report_state,
+        trash_time=trash_time, messages=get_flashed_messages(),
+    )
+
+
+@app.post("/reports/trash/<int:report_id>/restore")
+def restore_report(report_id):
+    with db(write=True) as conn:
+        if not current_account(conn):
+            abort(403)
+        if "trashed_at" not in report_columns(conn):
+            abort(404)
+        add_report_trash_columns(conn)
+        changed = conn.execute(
+            "UPDATE reports SET trashed_at=NULL, trash_revision=? WHERE id=? AND owner=? AND trashed_at IS NOT NULL",
+            (uuid4().hex, report_id, session["user"]),
+        ).rowcount
+        if changed != 1:
+            abort(404)
+    flash("已還原報告。")
+    return redirect(url_for("report_trash"), code=303)
 
 
 class ReportInputError(ValueError):
@@ -1038,7 +1287,10 @@ def apply_report_change(report_id, original, data, state, comment, owner, upload
                 abort(403)
             if original:
                 revision = request.form.get("revision")
-                fresh = connection.execute("SELECT updated FROM reports WHERE id=?", (report_id,)).fetchone()
+                fresh = connection.execute(
+                    f"SELECT updated FROM reports WHERE id=? AND owner=? AND {active_reports(connection)}",
+                    (report_id, session["user"]),
+                ).fetchone()
                 if revision != original["updated"] or not fresh or fresh["updated"] != revision:
                     abort(409, "這份報告已有更新。請重新載入後再儲存。")
 
@@ -1724,11 +1976,12 @@ def backup_snapshot():
         if not account:
             abort(403)
         owner = account["name"]
+        active = active_reports(connection)
         reports = connection.execute(
-            report_export_query(connection) + " WHERE reports.owner=? ORDER BY reports.id", (owner,),
+            report_export_query(connection) + f" WHERE reports.owner=? AND {active} ORDER BY reports.id", (owner,),
         ).fetchall()
         history = connection.execute(
-            "SELECT history.* FROM history JOIN reports ON reports.id=history.report WHERE reports.owner=? ORDER BY history.id",
+            f"SELECT history.* FROM history JOIN reports ON reports.id=history.report WHERE reports.owner=? AND {active} ORDER BY history.id",
             (owner,),
         ).fetchall()
     return account, reports, history
