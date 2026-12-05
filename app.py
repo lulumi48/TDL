@@ -16,7 +16,7 @@ from hashlib import sha256
 from math import ceil
 from pathlib import Path
 from uuid import uuid4
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
 import click
@@ -88,13 +88,24 @@ DROPDOWNS = {
     "工程": ("蘇州廠", "東莞廠", "台北廠"),
 }
 MIB = 1024 ** 2
-UPLOAD_FIELDS = (
-    ("images", "image", "圖片", 5, 8 * MIB),
-)
+REPORT_UPLOAD_LIMIT = 50 * MIB
+ATTACHMENT_LIMITS = {"image": (5, 8 * MIB), "file": (5, 20 * MIB)}
 IMAGE_TYPES = {
     "JPEG": ("image/jpeg", ".jpg"), "PNG": ("image/png", ".png"),
     "WEBP": ("image/webp", ".webp"), "GIF": ("image/gif", ".gif"),
 }
+IMAGE_EXTENSIONS = frozenset((".jpg", ".jpeg", ".png", ".webp", ".gif"))
+DOCUMENT_TYPES = {
+    ".pdf": ("application/pdf", None),
+    ".doc": ("application/msword", None),
+    ".docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "word/document.xml"),
+    ".xls": ("application/vnd.ms-excel", None),
+    ".xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xl/workbook.xml"),
+    ".xlsm": ("application/vnd.ms-excel.sheet.macroEnabled.12", "xl/workbook.xml"),
+    ".ppt": ("application/vnd.ms-powerpoint", None),
+    ".pptx": ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "ppt/presentation.xml"),
+}
+OLE_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 EXCEL_PREVIEWS = OrderedDict()
 EXCEL_PREVIEW_AGE = 15 * 60
 EXCEL_PREVIEW_COUNT = 8
@@ -351,7 +362,7 @@ def guard():
         session["csrf"] = secrets.token_hex(24)
     if request.method == "POST":
         if request.endpoint == "edit" and request.mimetype == "multipart/form-data":
-            request.max_content_length = 50 * MIB
+            request.max_content_length = REPORT_UPLOAD_LIMIT
         token = request.form.get("csrf", "").encode()
         if not secrets.compare_digest(token, session["csrf"].encode()):
             abort(400)
@@ -1258,21 +1269,52 @@ def image_type(content):
     return mime, extension
 
 
+def document_type(content, extension):
+    mime, part = DOCUMENT_TYPES[extension]
+    valid = False
+    if part:
+        try:
+            # Inspect the package directory without extracting or opening document contents.
+            with ZipFile(io.BytesIO(content)) as package:
+                valid = package.getinfo("[Content_Types].xml").file_size > 0 and package.getinfo(part).file_size > 0
+        except (BadZipFile, KeyError, UnicodeError):
+            pass
+    elif extension == ".pdf":
+        valid = re.search(rb"%PDF-[12]\.[0-9]", content[:1024]) is not None
+    else:
+        valid = len(content) >= 512 and content.startswith(OLE_SIGNATURE)
+    if not valid:
+        raise ReportInputError(f"檔案內容與 {extension} 格式不符，請重新儲存原檔再上傳。")
+    return mime
+
+
 def pending_attachments(data):
     result = []
-    for field, kind, title, limit, size in UPLOAD_FIELDS:
-        old_count = sum(item["kind"] == kind for item in data.get("_attachments", []))
-        files = [file for file in request.files.getlist(field) if file.filename]
-        if old_count + len(files) > limit:
-            raise ReportInputError(f"每份報告最多可有 {limit} 個{title}。")
-        for file in files:
+    counts = Counter(item["kind"] for item in data.get("_attachments", []))
+    for field in ("attachments", "images"):
+        for file in request.files.getlist(field):
+            if not file.filename:
+                continue
+            stem, extension = os.path.splitext(attachment_name(file.filename))
+            extension = extension.lower()
+            if field == "images" or extension in IMAGE_EXTENSIONS:
+                kind, title = "image", "張圖片"
+            elif extension in DOCUMENT_TYPES:
+                kind, title = "file", "個檔案"
+            else:
+                raise ReportInputError("請上傳 JPG、PNG、WebP、GIF 圖片或 PDF、Word、Excel、PowerPoint 檔案。")
+            limit, size = ATTACHMENT_LIMITS[kind]
+            counts[kind] += 1
+            if counts[kind] > limit:
+                raise ReportInputError(f"每份報告最多可有 {limit} {title}。")
             content = file.stream.read(size + 1)
             if not content or len(content) > size:
-                raise ReportInputError(f"每個{title}須有內容且小於或等於 {size // MIB} MB。")
-            name = attachment_name(file.filename)
-            stem, _ = os.path.splitext(name)
-            mime, extension = image_type(content)
-            name = (stem.strip() or "圖片")[:110] + extension
+                raise ReportInputError(f"每{title}須有內容且小於或等於 {size // MIB} MB。")
+            if kind == "image":
+                mime, extension = image_type(content)
+            else:
+                mime = document_type(content, extension)
+            name = (stem.strip() or "附件")[:110] + extension
             result.append((kind, name, mime, content))
     return result
 
@@ -1340,6 +1382,8 @@ EDIT_TEMPLATE = """
 .report-images {display:flex; flex-wrap:wrap; gap: .75rem; padding:0; list-style:none}
 .report-images a {display:grid; gap:.35rem; width:min(160px, 100%); overflow-wrap:anywhere}
 .report-images img {width:100%; height:104px; object-fit:contain; border-radius:.4rem; background:#eef3f8}
+.report-files {display:grid; gap:.4rem; padding:0; list-style:none}
+.report-files a {display:inline-block; max-width:100%; padding:.45rem .7rem; border:1px solid #dce5ed; border-radius:5px; overflow-wrap:anywhere}
 .rich-field {grid-column:1/-1}
 .rich-toolbar {display:flex; flex-wrap:wrap; align-items:center; gap:.3rem; padding:.42rem; border:1px solid #cbd5e1; border-radius:5px 5px 0 0; background:#f6f9fc}
 .rich-toolbar[hidden] {display:none}
@@ -1429,7 +1473,7 @@ EDIT_TEMPLATE = """
     </div>
     <div class="uploads">
       <div>
-        <h3>圖片</h3>
+        <h3>圖片與附件</h3>
         {% if d.get('圖') %}<p class="muted">{{d['圖']}}</p>{% endif %}
         {% if images %}
           <ul class="report-images">
@@ -1439,13 +1483,28 @@ EDIT_TEMPLATE = """
           {% endfor %}
           </ul>
         {% endif %}
-        {% if editable and images|length < 5 %}
-          <label class="drop-zone" data-remaining="{{5 - images|length}}" data-size="{{8 * mib}}">
-            將圖片拖到這裡，或點選檔案
-            <input name="images" type="file" aria-describedby="images-status" accept="image/jpeg,image/png,image/webp,image/gif" multiple>
-            <small>JPG、PNG、WebP、GIF。每張最多 8 MB，每份報告最多 5 張。</small>
+        {% if documents %}
+          <ul class="report-files" aria-label="附件檔案">
+            {% for item in documents %}
+              <li><a href="{{url_for('report_attachment', report_id=i, attachment_id=item.id)}}">{{item.name}}</a></li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+        {% if editable and (remaining.image or remaining.file) %}
+          <label class="drop-zone" data-image-remaining="{{remaining.image}}" data-file-remaining="{{remaining.file}}"
+                 data-image-size="{{attachment_limits.image[1]}}" data-file-size="{{attachment_limits.file[1]}}"
+                 data-image-extensions="{{image_extensions|join(',')}}" data-file-extensions="{{document_extensions|join(',')}}"
+                 data-upload-limit="{{upload_limit}}">
+            將圖片或檔案拖到這裡，或點選檔案
+            <input name="attachments" type="file" aria-describedby="attachments-help attachments-status" accept="{{accepted_attachments|join(',')}}" multiple>
+            <small id="attachments-help">
+              JPG、PNG、WebP、GIF，每張最多 {{attachment_limits.image[1] // mib}} MB。PDF、Word、Excel、PowerPoint，每個檔案最多 {{attachment_limits.file[1] // mib}} MB。<br>
+              這份報告還可新增 {{remaining.image}} 張圖片及 {{remaining.file}} 個檔案。按「儲存草稿」或「提交報告」即可上傳。
+            </small>
           </label>
-          <p id="images-status" class="upload-status" aria-live="polite"></p>
+          <p id="attachments-status" class="upload-status" aria-live="polite"></p>
+        {% elif editable %}
+          <p class="muted">這份報告的圖片與檔案已達上限。</p>
         {% endif %}
       </div>
     </div>
@@ -1602,19 +1661,36 @@ for (const field of document.querySelectorAll("[data-rich-field]")) {
 
 for (const zone of document.querySelectorAll(".drop-zone")) {
   const input = zone.querySelector("input");
-  const status = document.getElementById(input.getAttribute("aria-describedby"));
-  const limit = Number(zone.dataset.remaining);
-  const maxSize = Number(zone.dataset.size);
+  const status = document.getElementById("attachments-status");
+  const imageExtensions = new Set(zone.dataset.imageExtensions.split(","));
+  const fileExtensions = new Set(zone.dataset.fileExtensions.split(","));
   let selected = [];
+  function attachmentError(files) {
+    let imageCount = 0;
+    let fileCount = 0;
+    let totalSize = 0;
+    for (const file of files) {
+      const extension = file.name.trim().toLowerCase().match(/\.[^.]+$/)?.[0];
+      const image = imageExtensions.has(extension);
+      if (!image && !fileExtensions.has(extension)) return "有檔案的格式不支援。";
+      const maxSize = Number(image ? zone.dataset.imageSize : zone.dataset.fileSize);
+      if (!file.size || file.size > maxSize) return "有檔案沒有內容或超過該格式的大小限制。";
+      if (image) imageCount += 1;
+      else fileCount += 1;
+      totalSize += file.size;
+    }
+    if (imageCount > Number(zone.dataset.imageRemaining)) return "已超過這份報告可新增的圖片張數。";
+    if (fileCount > Number(zone.dataset.fileRemaining)) return "已超過這份報告可新增的檔案數量。";
+    if (totalSize >= Number(zone.dataset.uploadLimit)) return "一次上傳須低於 50 MB，請分次儲存。";
+    return "";
+  }
   function select(files) {
     const next = [...selected];
     for (const file of files) {
       if (!next.some(item => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified)) next.push(file);
     }
-    let error = "";
-    if (next.length > limit) error = "此欄位剩餘 " + limit + " 個上傳名額。";
-    else if (next.some(file => file.size === 0 || file.size > maxSize)) error = "有檔案沒有內容或超過大小限制。";
-    else selected = next;
+    const error = attachmentError(next);
+    if (!error) selected = next;
     const transfer = new DataTransfer();
     for (const file of selected) transfer.items.add(file);
     input.files = transfer.files;
@@ -1790,6 +1866,10 @@ def edit(i):
         for entry in history
     ]
     attachments = data.get("_attachments", [])
+    attachment_counts = Counter(item["kind"] for item in attachments)
+    remaining = {kind: max(0, limit - attachment_counts[kind]) for kind, (limit, _) in ATTACHMENT_LIMITS.items()}
+    image_extensions = sorted(IMAGE_EXTENSIONS)
+    document_extensions = list(DOCUMENT_TYPES)
     return page(
         EDIT_TEMPLATE, i=i, r=report, d=data, fields=EDIT_FIELDS, editable=editable,
         rich_fields=RICH_FIELDS, rich_text=report_rich_text(data),
@@ -1797,6 +1877,10 @@ def edit(i):
         dropdowns=DROPDOWNS, original_options=original_options, follow_up_field=FOLLOW_UP_DATE,
         error=error, mib=MIB,
         images=[item for item in attachments if item["kind"] == "image"],
+        documents=[item for item in attachments if item["kind"] == "file"],
+        remaining=remaining, attachment_limits=ATTACHMENT_LIMITS, upload_limit=REPORT_UPLOAD_LIMIT,
+        image_extensions=image_extensions, document_extensions=document_extensions,
+        accepted_attachments=(image_extensions if remaining["image"] else []) + (document_extensions if remaining["file"] else []),
         notice=notice, excel_choices=excel_choices, excel_token=excel_token,
     ), (400 if error else 200)
 
