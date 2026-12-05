@@ -54,7 +54,7 @@ PIE_COLORS = ("A6371F", "2D6271", "A56C23", "536654", "71557B", "5A667A", "AA566
 SERVER = "伺服器／資料中心"
 NETWORK = "一般網通"
 APPLICATION_TERMS = (
-    (AI_SERVER, r"(?:ai|gpu)[ -]*(?:伺服器|服务器|server|機櫃|机柜|rack|資料中心|数据中心|data[ -]?center)|ai[ -]*(?:加速器|訓練|训练|推論|推理)|\b(?:nvl72|nvl144|gb200|gb300|hgx|dgx)\b"),
+    (AI_SERVER, r"(?:ai|gpu)[ /-]*(?:伺服器|服务器|server|機櫃|机柜|rack|資料中心|数据中心|data[ -]?center)|ai[ -]*(?:加速器|訓練|训练|推論|推理)|\b(?:nvl72|nvl144|gb200|gb300|hgx|dgx)\b"),
     (OPTICAL, r"光模[組组塊块]|光[收接][發发]模[組组塊块]|光收[發发]器|矽光子|硅光子|光[引]擎|\b(?:optical[ -](?:transceiver|module)|cpo|lpo|npo)\b"),
     (SERVER, r"伺服器|服务器|資料中心|數據中心|数据中心|\b(?:server|data[ -]?cent(?:er|re)|hpc)\b"),
     (NETWORK, r"網通|网通|交換器|交换机|路由器|基地台|光通訊|光通信|\b(?:router|ethernet|pon|telecom)\b"),

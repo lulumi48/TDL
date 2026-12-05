@@ -83,6 +83,11 @@ DROPDOWNS = {
     "專案類別": ("FAE", "研發", "PM", "FAE/客訴"),
     "業務": SALES,
     "客戶狀態": ("未導入", "已導入", "送樣中", "已量產"),
+    "客戶類型": (
+        "A/D電源(含ATX)", "AI/伺服器", "BBU", "記憶體(DDR)", "顯示卡(VGA)",
+        "筆記型電腦(NB)", "工業電腦(IPC)", "網通電源(POE)", "車用電子(Automotive)",
+        "電源模塊(Power Module)", "馬達控制(含變頻器)", "儲能電源", "光模塊", "其他",
+    ),
     "執行狀態": ("已完成", "未完成", "暫停開發"),
     "工程": ("蘇州廠", "東莞廠", "台北廠"),
 }
@@ -253,8 +258,6 @@ def init(source):
         try:
             for sheet in workbook:
                 if "List" in sheet.title:
-                    customer_types = [str(c[0]) for c in sheet.iter_rows(min_row=2, max_col=1, values_only=True) if c[0]]
-                    conn.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", ("types", json.dumps(customer_types, ensure_ascii=False)))
                     continue
 
                 name = re.match(r"[A-Za-z]+", sheet.title)
@@ -1422,13 +1425,12 @@ EDIT_TEMPLATE = """
         {% elif k == follow_up_field and editable %}
           <input name="{{k}}" type="date" value="{{d.get(k,'')}}">
         {% else %}
-          <input name="{{k}}" value="{{d.get(k,'')}}" {% if k=='客戶類型' %}list="types"{% endif %} {% if not editable or k=='負責人員' %}readonly{% endif %}>
+          <input name="{{k}}" value="{{d.get(k,'')}}" {% if not editable or k=='負責人員' %}readonly{% endif %}>
         {% endif %}
       </label>
       {% endif %}
     {% endfor %}
     </div>
-    <datalist id="types">{% for t in types %}<option value="{{t}}">{% endfor %}</datalist>
     <div class="uploads">
       <div>
         <h3>圖片</h3>
@@ -1769,7 +1771,6 @@ def edit(i):
 
     with db() as connection:
         history = connection.execute("SELECT * FROM history WHERE report=? ORDER BY id DESC", (i,)).fetchall()
-        types = connection.execute("SELECT value FROM settings WHERE key='types'").fetchone()
     history = [
         (entry, json.dumps({key: value for key, value in report_values(json.loads(entry["data"])).items() if value}, ensure_ascii=False, indent=2))
         for entry in history
@@ -1779,7 +1780,6 @@ def edit(i):
         EDIT_TEMPLATE, i=i, r=report, d=data, fields=EDIT_FIELDS, editable=editable,
         rich_fields=RICH_FIELDS, rich_text=report_rich_text(data),
         current_state=current_state, report_state=report_state, hist=history,
-        types=json.loads(types[0]) if types else [],
         dropdowns=DROPDOWNS, original_options=original_options, follow_up_field=FOLLOW_UP_DATE,
         error=error, mib=MIB,
         images=[item for item in attachments if item["kind"] == "image"],
