@@ -31,7 +31,9 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from drive_store import Database, StorageUnavailable
-from excel_import import CUSTOMER_TYPE_OPTIONS, ExcelImportError, customer_type_matches, parse_excel
+from excel_import import (
+    CUSTOMER_TYPE_OPTIONS, MAX_FILE_BYTES, ExcelImportError, customer_type_matches, label_key, parse_excel,
+)
 from kpi_report import KpiTemplateError, WorkEntry, write_kpi_presentation
 from market_project import parse_market_project
 from market_signals import current_market_signals
@@ -361,8 +363,11 @@ def guard():
     if "csrf" not in session:
         session["csrf"] = secrets.token_hex(24)
     if request.method == "POST":
-        if request.endpoint == "edit" and request.mimetype == "multipart/form-data":
-            request.max_content_length = REPORT_UPLOAD_LIMIT
+        if request.mimetype == "multipart/form-data":
+            if request.endpoint == "edit":
+                request.max_content_length = REPORT_UPLOAD_LIMIT
+            elif request.endpoint == "import_reports":
+                request.max_content_length = MAX_FILE_BYTES + MIB
         token = request.form.get("csrf", "").encode()
         if not secrets.compare_digest(token, session["csrf"].encode()):
             abort(400)
@@ -370,6 +375,8 @@ def guard():
 
 @app.errorhandler(413)
 def request_too_large(_error):
+    if request.endpoint == "import_reports":
+        return render_excel_import(f"Excel 檔案不得超過 {MAX_FILE_BYTES // MIB} MB。", 413)
     return page("<section><p>這次上傳超過 50 MB，請分次上傳後再儲存。</p></section>"), 413
 
 
@@ -977,7 +984,7 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
       <p id="report-month-note" class="muted">月份以報告的更新日期為準，未填時依序採用開案日期和系統更新時間。產生月報時，兩欄留空會使用本月。</p>
     {% endif %}
     <button>搜尋</button>
-    <a class="btn" href="{{url_for('edit', i=0, _anchor='excel-import')}}">匯入 Excel</a>
+    <a class="btn" href="{{url_for('import_reports')}}">匯入 Excel</a>
     <a class="btn" href="{{url_for('export', **export_filters)}}">匯出 Excel</a>
     {% if admin %}
       <button type="submit" formaction="{{url_for('monthly_report')}}">產生月報（Excel）</button>
@@ -1319,6 +1326,26 @@ def pending_attachments(data):
     return result
 
 
+def record_report(connection, report_id, data, state, comment, owner, source):
+    values = json.dumps(data, ensure_ascii=False)
+    stamp = now()
+    if report_id:
+        connection.execute(
+            "UPDATE reports SET data=?,state=?,comment=?,updated=? WHERE id=?",
+            (values, state, comment, stamp, report_id),
+        )
+    else:
+        report_id = connection.execute(
+            "INSERT INTO reports(owner,data,state,comment,source,updated) VALUES (?,?,?,?,?,?)",
+            (owner, values, state, comment, source, stamp),
+        ).lastrowid
+    connection.execute(
+        "INSERT INTO history(report,actor,stamp,data,state,comment) VALUES (?,?,?,?,?,?)",
+        (report_id, session["user"], stamp, values, state, comment),
+    )
+    return report_id
+
+
 def apply_report_change(report_id, original, data, state, comment, owner, uploads):
     new_attachments = []
     sqlite_updated = False
@@ -1342,22 +1369,7 @@ def apply_report_change(report_id, original, data, state, comment, owner, upload
                 })
             if new_attachments:
                 data.setdefault("_attachments", []).extend(new_attachments)
-            values = json.dumps(data, ensure_ascii=False)
-            stamp = now()
-            if original:
-                connection.execute(
-                    "UPDATE reports SET data=?,state=?,comment=?,updated=? WHERE id=?",
-                    (values, state, comment, stamp, report_id),
-                )
-            else:
-                report_id = connection.execute(
-                    "INSERT INTO reports(owner,data,state,comment,source,updated) VALUES (?,?,?,?,?,?)",
-                    (owner, values, state, comment, "網頁新增", stamp),
-                ).lastrowid
-            connection.execute(
-                "INSERT INTO history(report,actor,stamp,data,state,comment) VALUES (?,?,?,?,?,?)",
-                (report_id, session["user"], stamp, values, state, comment),
-            )
+            report_id = record_report(connection, report_id, data, state, comment, owner, "網頁新增")
             sqlite_updated = True
     except Exception as error:
         # A Drive timeout after the SQLite write can mean Drive already saved the references.
@@ -1511,6 +1523,9 @@ EDIT_TEMPLATE = """
     {% if editable %}
       <button name="action" value="save">儲存草稿</button>
       <button name="action" value="submit">提交報告</button>
+      {% if not r %}
+        <a class="btn" href="{{url_for('import_reports')}}">匯入 Excel</a>
+      {% else %}
       <div id="excel-import" class="uploads">
         <h3>匯入既有 Excel 報告</h3>
         {% if excel_choices %}
@@ -1528,9 +1543,10 @@ EDIT_TEMPLATE = """
         <label>選擇 Excel 檔案
           <input name="excel" type="file" accept=".xlsx,.xlsm,.xls">
         </label>
-        <small>上限 12 MB。匯入會填入表單，確認後再儲存草稿或提交報告。</small>
+        <small>上限 {{excel_limit}} MB。帶入後可核對欄位，再儲存這份報告。</small>
         <div><button name="action" value="import_excel">讀取 Excel 並帶入</button></div>
       </div>
+      {% endif %}
     {% endif %}
     {% if r and r.owner==session.user and current_state=='完成' %}
       <button name="action" value="reopen">轉回草稿</button>
@@ -1744,9 +1760,38 @@ def read_excel_preview(report_id, revision, token):
     return rows
 
 
-def fill_excel_fields(data, row):
+EXCEL_OPTION_ALIASES = {
+    "專案類別": {
+        "研发": "研發", "rd": "研發", "rnd": "研發", "researchanddevelopment": "研發",
+        "fae客诉": "FAE/客訴", "委外開發": "研發", "蘇州開發": "研發", "東莞開發": "研發",
+    },
+    "執行狀態": {
+        "完成": "已完成", "結案": "已完成", "已結案": "已完成", "completed": "已完成",
+        "進行中": "未完成", "处理中": "未完成", "處理中": "未完成",
+        "pending": "未完成", "inprogress": "未完成",
+        "暫停": "暫停開發", "暫停異常": "暫停開發", "onhold": "暫停開發",
+    },
+    "客戶狀態": {"入bom": "已導入", "已入bom": "已導入", "已送樣": "送樣中", "量產": "已量產"},
+}
+
+
+def excel_option(field, supplied):
+    key = label_key(supplied)
+    match = next((option for option in DROPDOWNS[field] if label_key(option) == key), None)
+    if not match:
+        match = EXCEL_OPTION_ALIASES.get(field, {}).get(key)
+    if not match and field == "工程":
+        places = re.findall(r"蘇州|苏州|東莞|东莞|台北|臺北", supplied)
+        plants = {place.translate(str.maketrans("苏东臺", "蘇東台")) + "廠" for place in places}
+        if len(plants) == 1:
+            match = plants.pop()
+    return match
+
+
+def excel_field_values(data, row):
     values = row.values.copy()
     messages = []
+    unmapped = {}
     supplied_type = values.pop("客戶類型", "")
     matches = customer_type_matches(supplied_type)
     from_project = not matches and not data.get("客戶類型")
@@ -1763,26 +1808,109 @@ def fill_excel_fields(data, row):
         messages.append(f"客戶類型可能是{'、'.join(matches)}，請手動選擇。")
     elif supplied_type and supplied_type != data.get("客戶類型"):
         messages.append("Excel 的「客戶類型」不在選單中，請手動選擇。")
-    for field, options in DROPDOWNS.items():
+    if supplied_type and "客戶類型" not in values:
+        unmapped["客戶類型"] = supplied_type
+    for field in DROPDOWNS:
         if field == "客戶類型":
             continue
         supplied = values.pop(field, "")
         if supplied:
-            match = next((option for option in options if search_key(option) == search_key(supplied)), None)
+            match = excel_option(field, supplied)
             if match:
                 values[field] = match
+                if field == "工程" and label_key(supplied) != label_key(match) and not data.get("工程負責"):
+                    values.setdefault("工程負責", supplied)
             elif supplied != data.get(field):
+                unmapped[field] = supplied
                 messages.append(f"Excel 的「{field}」不在選單中，請手動選擇。")
-    if FOLLOW_UP_DATE in values:
-        follow_up = calendar_date(values.pop(FOLLOW_UP_DATE))
-        if follow_up:
-            values[FOLLOW_UP_DATE] = follow_up.isoformat()
-        else:
+    for field in (OPENING_DATE, "更新日期", "預計結案日期", FOLLOW_UP_DATE):
+        if field not in values:
+            continue
+        date = calendar_date(values[field])
+        if date:
+            values[field] = date.isoformat()
+        elif field == FOLLOW_UP_DATE:
+            unmapped[field] = values.pop(field)
             messages.append("Excel 的下階段追蹤日期無法辨識，請手動選擇日期。")
+    return values, messages, unmapped
+
+
+def fill_excel_fields(data, row):
+    values, messages, _ = excel_field_values(data, row)
     data.update(values)
     set_report_rich_text(data, report_rich_text(data))
     notes = " ".join(messages)
     return f"已從「{row.sheet}」第 {row.number} 列帶入 {len(values)} 個欄位。確認後可儲存草稿或提交報告。 {notes}".strip()
+
+
+EXCEL_IMPORT_TEMPLATE = """
+<section>
+  <h1>匯入 Excel 報告</h1>
+  {% if error %}<p role="alert">{{error}}</p>{% endif %}
+  <p>辨識到的專案會直接存為草稿，並顯示在你的總覽報告清單。</p>
+  <form method="post" enctype="multipart/form-data">
+    """ + TOKEN + """
+    <label>選擇 Excel 檔案
+      <input name="excel" type="file" accept=".xlsx,.xlsm,.xls" required aria-describedby="excel-help">
+    </label>
+    <p id="excel-help" class="muted">每檔上限 {{excel_limit}} MB。所有工作表的專案會匯入目前登入的帳號。</p>
+    <button>匯入專案到總覽</button>
+    <a href="{{url_for('home', _anchor='reports-list')}}">返回總覽</a>
+  </form>
+</section>
+"""
+
+
+def render_excel_import(error="", status=200):
+    return page(EXCEL_IMPORT_TEMPLATE, error=error, excel_limit=MAX_FILE_BYTES // MIB), status
+
+
+def save_excel_reports(rows):
+    owner = session["user"]
+    imported = skipped = needs_review = 0
+    with db(write=True) as connection:
+        if not current_account(connection):
+            abort(403)
+        existing = {row[0] for row in connection.execute(
+            "SELECT json_extract(data, '$._excel_import_key') FROM reports WHERE owner=?", (owner,),
+        )}
+        for row in rows:
+            content = json.dumps(row.values, ensure_ascii=False, sort_keys=True)
+            key = sha256(content.encode("utf-8")).hexdigest()
+            if key in existing:
+                skipped += 1
+                continue
+            data, _, unmapped = excel_field_values({}, row)
+            if not data.get("專案名稱"):
+                description = data.get("專案內容") or data["進度說明"]
+                data["專案名稱"] = description.splitlines()[0].strip()[:65]
+            if unmapped:
+                raw = [f"Excel 原值｜{field}：{value}" for field, value in unmapped.items()]
+                data["備註"] = "\n".join(filter(None, (data.get("備註"), *raw)))
+                needs_review += 1
+            data.update({"負責人員": owner, "_excel_import_key": key})
+            record_report(connection, 0, data, "草稿", "", owner, f"Excel｜{row.sheet}!{row.number}")
+            existing.add(key)
+            imported += 1
+    return imported, skipped, needs_review
+
+
+@app.route("/reports/import-excel", methods=["GET", "POST"])
+def import_reports():
+    if request.method == "GET":
+        return render_excel_import()
+    try:
+        rows = parse_excel(request.files.get("excel"), EXCEL_FIELDS)
+    except ExcelImportError as error:
+        return render_excel_import(str(error), 400)
+    imported, skipped, needs_review = save_excel_reports(rows)
+    messages = [f"已匯入 {imported} 筆專案為草稿。"]
+    if skipped:
+        messages.append(f"已略過 {skipped} 筆重複專案。")
+    if needs_review:
+        messages.append(f"{needs_review} 筆專案有欄位需要核對，Excel 原值已保留在備註。")
+    flash(" ".join(messages))
+    return redirect(url_for("home", _anchor="reports-list"), code=303)
 
 
 def validate_report_fields(data, original_options):
@@ -1810,6 +1938,8 @@ def edit(i):
     excel_token = ""
     if request.method == "POST":
         action = request.form.get("action")
+        if not i and action == "import_excel":
+            return import_reports()
         state = current_state
         comment = report["comment"] if report else ""
         owner = report["owner"] if report else session["user"]
@@ -1881,7 +2011,7 @@ def edit(i):
         remaining=remaining, attachment_limits=ATTACHMENT_LIMITS, upload_limit=REPORT_UPLOAD_LIMIT,
         image_extensions=image_extensions, document_extensions=document_extensions,
         accepted_attachments=(image_extensions if remaining["image"] else []) + (document_extensions if remaining["file"] else []),
-        notice=notice, excel_choices=excel_choices, excel_token=excel_token,
+        notice=notice, excel_choices=excel_choices, excel_token=excel_token, excel_limit=MAX_FILE_BYTES // MIB,
     ), (400 if error else 200)
 
 
