@@ -112,6 +112,7 @@ EXCEL_PREVIEWS = OrderedDict()
 EXCEL_PREVIEW_AGE = 15 * 60
 EXCEL_PREVIEW_COUNT = 8
 REPORT_STATES = ("草稿", "完成")
+REPORT_GROUP_ANCHORS = {"草稿": "draft-reports", "完成": "completed-reports"}
 LEGACY_REPORT_STATES = {"待審核": "完成", "已核准": "完成", "退回": "草稿"}
 FAILED_LOGINS = OrderedDict()
 PASSWORD_HASH_METHOD = "pbkdf2:sha256:1000000"
@@ -994,33 +995,36 @@ REPORT_LIST_STYLE = """
 .report-select {width:auto; min-width:18px; min-height:18px; accent-color:#245d98}
 .report-selection {white-space:nowrap}
 .report-updated {white-space:nowrap}
+.report-group {overflow:auto}
+.report-group-shortcuts a:hover {text-decoration:underline}
 </style>
 """
 
 
 REPORT_SELECTION_SCRIPT = """
 <script nonce="{{g.csp_nonce}}">
-  const list = document.getElementById("report-selection");
-  const selectAll = document.getElementById("report-select-all");
-  const selectedItems = [...list.querySelectorAll('input[name="selected"]')];
-  const countLabel = document.getElementById("report-selection-count");
-  const bulkActions = list.querySelectorAll("[data-report-bulk-action]");
-  function syncReportSelection() {
-    const count = selectedItems.filter(item => item.checked).length;
-    selectAll.checked = count === selectedItems.length;
-    selectAll.indeterminate = count > 0 && count < selectedItems.length;
-    for (const action of bulkActions) action.disabled = count === 0;
-    countLabel.textContent = `已選取 ${count} 筆`;
-  }
-  selectAll.hidden = false;
-  countLabel.hidden = false;
-  document.getElementById("report-select-all-label").hidden = true;
-  list.addEventListener("change", event => {
-    if (event.target === selectAll) for (const item of selectedItems) item.checked = selectAll.checked;
+  for (const list of document.querySelectorAll("[data-report-selection]")) {
+    const selectAll = list.querySelector("[data-report-select-all]");
+    const selectedItems = [...list.querySelectorAll('input[name="selected"]')];
+    const countLabel = list.querySelector("[data-report-selection-count]");
+    const bulkActions = list.querySelectorAll("[data-report-bulk-action]");
+    function syncReportSelection() {
+      const count = selectedItems.filter(item => item.checked).length;
+      selectAll.checked = count === selectedItems.length;
+      selectAll.indeterminate = count > 0 && count < selectedItems.length;
+      for (const action of bulkActions) action.disabled = count === 0;
+      countLabel.textContent = `已選取 ${count} 筆`;
+    }
+    selectAll.hidden = false;
+    countLabel.hidden = false;
+    list.querySelector("[data-report-select-all-label]").hidden = true;
+    list.addEventListener("change", event => {
+      if (event.target === selectAll) for (const item of selectedItems) item.checked = selectAll.checked;
+      syncReportSelection();
+    });
+    window.addEventListener("pageshow", syncReportSelection);
     syncReportSelection();
-  });
-  window.addEventListener("pageshow", syncReportSelection);
-  syncReportSelection();
+  }
 </script>
 """
 
@@ -1056,9 +1060,11 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
     <p>目前沒有設定下階段追蹤日期的專案。</p>
   {% endif %}
 </section>
-<div class="grid">
-  {% for k,v in counts.items() %}<div class="stat">{{k}}<br><b>{{v}}</b></div>{% endfor %}
-</div>
+<nav class="grid report-group-shortcuts" aria-label="報告分區">
+  {% for state, rows in report_groups.items() %}
+    <a class="stat" href="#{{report_group_anchors[state]}}">{{state}}報告<br><b>{{rows|length}} 筆</b></a>
+  {% endfor %}
+</nav>
 <section>
   {% if month_error %}<p role="alert">{{month_error}}</p>{% endif %}
   <form>
@@ -1081,7 +1087,7 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
       <label>報告狀態
         <select name="state">
           <option value="">全部</option>
-          {% for state in counts %}<option {% if filter_state==state %}selected{% endif %}>{{state}}</option>{% endfor %}
+          {% for state in report_groups %}<option {% if filter_state==state %}selected{% endif %}>{{state}}</option>{% endfor %}
         </select>
       </label>
       {% if admin %}
@@ -1115,28 +1121,36 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
     {% endif %}
   </section>
 {% endif %}
-<section id="reports-list" aria-labelledby="reports-title" style="overflow:auto">
+<div id="reports-list">
+  <h2>報告清單</h2>
   {% for message in messages %}<p role="status">{{message}}</p>{% endfor %}
-  {% if can_manage_reports %}<form id="report-selection" method="post" action="{{url_for('delete_reports', **export_filters)}}">""" + TOKEN + """{% endif %}
+</div>
+{% for state, rows in report_groups.items() %}
+{% set section_id = report_group_anchors[state] %}
+{% set can_manage_reports = state in manageable_groups %}
+<section id="{{section_id}}" class="report-group" aria-labelledby="{{section_id}}-title">
+  {% if can_manage_reports %}<form data-report-selection method="post" action="{{url_for('delete_reports', **export_filters)}}">""" + TOKEN + """{% endif %}
   <div class="report-list-heading">
-    <div><h2 id="reports-title">報告清單</h2><p class="muted">共 {{rr|length}} 筆</p></div>
+    <div><h2 id="{{section_id}}-title">{{state}}報告</h2><p class="muted">共 {{rows|length}} 筆</p></div>
     {% if can_manage_reports %}
       <div class="report-actions">
-        <span id="report-selection-count" class="report-selection" aria-live="polite" hidden></span>
+        <span data-report-selection-count class="report-selection" aria-live="polite" hidden></span>
+        {% if state == '草稿' %}
         <button type="submit" formaction="{{url_for('complete_reports', **export_filters)}}"
                 data-report-bulk-action title="將選取的草稿報告改為完成">批量已完成</button>
-        <button type="submit" id="report-bulk-delete" class="report-delete" data-report-bulk-action>批量刪除</button>
+        {% endif %}
+        <button type="submit" class="report-delete" data-report-bulk-action>批量刪除</button>
       </div>
     {% endif %}
   </div>
-  {% if rr %}
+  {% if rows %}
   <table>
     <thead><tr>
-      {% if can_manage_reports %}<th scope="col"><span id="report-select-all-label">選取</span><input type="checkbox" class="report-select" id="report-select-all" aria-label="全選目前清單中的個人報告" hidden></th>{% endif %}
-      <th scope="col">人員</th><th scope="col">客戶</th><th scope="col">專案</th><th scope="col" aria-sort="descending">更新日期</th><th scope="col">執行狀態</th><th scope="col">報告狀態</th>{% if admin %}<th scope="col">報告月份</th>{% endif %}<th scope="col">操作</th>
+      {% if can_manage_reports %}<th scope="col"><span data-report-select-all-label>選取</span><input type="checkbox" class="report-select" data-report-select-all aria-label="全選自己的{{state}}報告" hidden></th>{% endif %}
+      <th scope="col">人員</th><th scope="col">客戶</th><th scope="col">專案</th><th scope="col" aria-sort="descending">更新日期</th><th scope="col">執行狀態</th>{% if admin %}<th scope="col">報告月份</th>{% endif %}<th scope="col">操作</th>
     </tr></thead>
     <tbody>
-      {% for r,d in rr %}
+      {% for r,d in rows %}
         {% set title = report_title(r,d) %}
         <tr>
           {% if can_manage_reports %}
@@ -1145,9 +1159,9 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
           <td>{{r.owner}}</td><td>{{d['客戶名稱']}}</td><td>{{title}}</td>
           {% set updated = updated_dates[r.id] %}
           <td class="report-updated">{% if updated %}<time datetime="{{updated.isoformat()}}" title="系統最後更新（台灣時間）">{{updated.strftime('%Y-%m-%d %H:%M')}}</time>{% else %}—{% endif %}</td>
-          <td>{{d['執行狀態']}}</td><td>{{report_state(r.state)}}</td>{% if admin %}<td>{{report_month(r,d)}}</td>{% endif %}
+          <td>{{d['執行狀態']}}</td>{% if admin %}<td>{{report_month(r,d)}}</td>{% endif %}
           <td><div class="report-actions">
-            <a href="{{url_for('edit', i=r.id)}}">{% if r.owner != session.user %}查看{% elif report_state(r.state) == '草稿' %}編輯{% else %}查看／編輯{% endif %}</a>
+            <a href="{{url_for('edit', i=r.id)}}">{% if r.owner != session.user %}查看{% elif state == '草稿' %}編輯{% else %}查看／編輯{% endif %}</a>
             {% if r.owner == session.user %}<button type="submit" name="single" value="{{r.id}}" class="report-delete-row" aria-label="刪除 {{title}}（{{r.id}}）">刪除</button>{% endif %}
           </div></td>
         </tr>
@@ -1155,11 +1169,12 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
     </tbody>
   </table>
   {% else %}
-    <p>目前沒有符合條件的報告。</p>
+    <p>目前沒有符合條件的{{state}}報告。</p>
   {% endif %}
   {% if can_manage_reports %}</form>{% endif %}
 </section>
-{% if can_manage_reports %}
+{% endfor %}
+{% if manageable_groups %}
 """ + REPORT_SELECTION_SCRIPT + """
 {% endif %}
 """
@@ -1191,13 +1206,19 @@ def home():
     reports.sort(key=lambda item: (
         updated_dates[item[0]["id"]] or datetime.datetime.min.replace(tzinfo=TAIPEI), item[0]["id"],
     ), reverse=True)
-    counts = {state: sum(report_state(row["state"]) == state for row, _ in reports) for state in REPORT_STATES}
+    report_groups = {state: [] for state in REPORT_STATES}
+    manageable_groups = set()
+    for row, data in reports:
+        state = report_state(row["state"])
+        report_groups[state].append((row, data))
+        if row["owner"] == session["user"]:
+            manageable_groups.add(state)
     return page(
-        HOME_TEMPLATE, rr=reports, counts=counts, admin=manager,
+        HOME_TEMPLATE, report_groups=report_groups, report_group_anchors=REPORT_GROUP_ANCHORS, admin=manager,
         messages=get_flashed_messages(), report_title=report_title,
-        can_manage_reports=any(row["owner"] == session["user"] for row, _ in reports),
+        manageable_groups=manageable_groups,
         customers=customer_statistics(reports) if manager else None,
-        report_state=report_state, report_month=report_month, month_error=month_error,
+        report_month=report_month, month_error=month_error,
         filter_state=LEGACY_REPORT_STATES.get(request.args.get("state"), request.args.get("state")),
         export_filters=overview_filters(manager),
         updated_dates=updated_dates, search_fields=SEARCH_FIELDS,
@@ -1241,18 +1262,18 @@ REPORT_TRASH_TEMPLATE = REPORT_LIST_STYLE + """
 {% endif %}
 <section style="overflow:auto">
   {% if rows %}
-    <form id="report-selection" method="post" action="{{url_for('purge_reports')}}">
+    <form data-report-selection method="post" action="{{url_for('purge_reports')}}">
       """ + TOKEN + """
       <div class="report-list-heading">
         <p class="muted">共 {{rows|length}} 筆</p>
         <div class="report-actions">
-          <span id="report-selection-count" class="report-selection" aria-live="polite" hidden></span>
-          <button type="submit" id="report-bulk-delete" class="report-delete" data-report-bulk-action>批量刪除</button>
+          <span data-report-selection-count class="report-selection" aria-live="polite" hidden></span>
+          <button type="submit" class="report-delete" data-report-bulk-action>批量刪除</button>
         </div>
       </div>
     <table>
       <thead><tr>
-        <th scope="col"><span id="report-select-all-label">選取</span><input type="checkbox" class="report-select" id="report-select-all" aria-label="全選回收桶中的報告" hidden></th>
+        <th scope="col"><span data-report-select-all-label>選取</span><input type="checkbox" class="report-select" data-report-select-all aria-label="全選回收桶中的報告" hidden></th>
         <th scope="col">報告編號</th><th scope="col">專案</th><th scope="col">客戶</th><th scope="col">報告狀態</th><th scope="col">刪除時間（台灣）</th><th scope="col">操作</th>
       </tr></thead>
       <tbody>{% for report, title, customer in rows %}
