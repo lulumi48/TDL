@@ -127,6 +127,11 @@ INVITE_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS registration_invites "
     "(digest TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)"
 )
+REPORT_ATTACHMENT_CLEANUP_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS report_attachment_cleanup (file TEXT PRIMARY KEY, owner TEXT NOT NULL)"
+)
+REPORT_ID_WATERMARK = "report_id_watermark"
+SETTINGS_SCHEMA = "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)"
 
 
 def hash_password(password):
@@ -140,7 +145,7 @@ SCHEMA = (
     INVITE_SCHEMA,
     "CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, owner TEXT, data TEXT, state TEXT, comment TEXT, source TEXT, updated TEXT, trashed_at TEXT, trash_revision TEXT)",
     "CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, report INTEGER, actor TEXT, stamp TEXT, data TEXT, state TEXT, comment TEXT)",
-    "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)",
+    SETTINGS_SCHEMA,
 )
 
 
@@ -848,6 +853,8 @@ def save_managed_account(conn, account, fields, password, action):
         if conn.execute("SELECT 1 FROM users WHERE name=? COLLATE NOCASE AND name<>?", (new_name, name)).fetchone():
             raise RegistrationError("此帳號已有人使用，請換一個帳號。")
         conn.execute("UPDATE reports SET owner=? WHERE owner=?", (new_name, name))
+        if pending_report_attachment_cleanup(conn, name, limit=1):
+            conn.execute("UPDATE report_attachment_cleanup SET owner=? WHERE owner=?", (new_name, name))
         conn.execute(
             """UPDATE reports SET data=json_set(data,'$."負責人員"',?) WHERE owner=? AND json_extract(data,'$."負責人員"')=?""",
             (new_name, new_name, name),
@@ -991,6 +998,33 @@ REPORT_LIST_STYLE = """
 """
 
 
+REPORT_SELECTION_SCRIPT = """
+<script nonce="{{g.csp_nonce}}">
+  const list = document.getElementById("report-selection");
+  const selectAll = document.getElementById("report-select-all");
+  const selectedItems = [...list.querySelectorAll('input[name="selected"]')];
+  const countLabel = document.getElementById("report-selection-count");
+  const deleteSelected = document.getElementById("report-bulk-delete");
+  function syncReportSelection() {
+    const count = selectedItems.filter(item => item.checked).length;
+    selectAll.checked = count === selectedItems.length;
+    selectAll.indeterminate = count > 0 && count < selectedItems.length;
+    deleteSelected.disabled = count === 0;
+    countLabel.textContent = `已選取 ${count} 筆`;
+  }
+  selectAll.hidden = false;
+  countLabel.hidden = false;
+  document.getElementById("report-select-all-label").hidden = true;
+  list.addEventListener("change", event => {
+    if (event.target === selectAll) for (const item of selectedItems) item.checked = selectAll.checked;
+    syncReportSelection();
+  });
+  window.addEventListener("pageshow", syncReportSelection);
+  syncReportSelection();
+</script>
+"""
+
+
 HOME_TEMPLATE = REPORT_LIST_STYLE + """
 <h1>{{'部門總覽' if admin else '個人工作報告'}}</h1>
 <div class="report-actions">
@@ -1124,32 +1158,9 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
   {% if can_manage_reports %}</form>{% endif %}
 </section>
 {% if can_manage_reports %}
-<script nonce="{{g.csp_nonce}}">
-  const list = document.getElementById("report-selection");
-  const selectAll = document.getElementById("report-select-all");
-  const selectedItems = [...list.querySelectorAll('input[name="selected"]')];
-  const countLabel = document.getElementById("report-selection-count");
-  const deleteSelected = document.getElementById("report-bulk-delete");
-  function syncReportSelection() {
-    const count = selectedItems.filter(item => item.checked).length;
-    selectAll.checked = count === selectedItems.length;
-    selectAll.indeterminate = count > 0 && count < selectedItems.length;
-    deleteSelected.disabled = count === 0;
-    countLabel.textContent = `已選取 ${count} 筆`;
-  }
-  selectAll.hidden = false;
-  countLabel.hidden = false;
-  document.getElementById("report-select-all-label").hidden = true;
-  list.addEventListener("change", event => {
-    if (event.target === selectAll) for (const item of selectedItems) item.checked = selectAll.checked;
-    syncReportSelection();
-  });
-  window.addEventListener("pageshow", syncReportSelection);
-  syncReportSelection();
-</script>
+""" + REPORT_SELECTION_SCRIPT + """
 {% endif %}
 """
-
 
 def report_title(report, data):
     return data["專案名稱"] or str(data["專案內容"] or "")[:65] or f"工作報告 {report['id']}"
@@ -1194,18 +1205,22 @@ def home():
 
 TRASH_REVIEW_TEMPLATE = REPORT_LIST_STYLE + """
 <section aria-labelledby="delete-title" style="overflow:auto">
-  <h1 id="delete-title">確認刪除 {{rows|length}} 筆報告</h1>
-  <p>報告會移入你的回收桶，可以從回收桶還原。</p>
+  <h1 id="delete-title">確認{{'永久' if permanent else ''}}刪除 {{rows|length}} 筆報告</h1>
+  {% if permanent %}
+    <p>所選報告及其歷史紀錄將永久刪除，無法從 TDL 還原。</p>
+  {% else %}
+    <p>報告會移入你的回收桶，可以從回收桶還原。</p>
+  {% endif %}
   <table>
     <thead><tr><th scope="col">報告編號</th><th scope="col">專案</th><th scope="col">客戶</th><th scope="col">報告狀態</th></tr></thead>
     <tbody>{% for report, title, customer in rows %}
       <tr><td>{{report.id}}</td><td>{{title}}</td><td>{{customer}}</td><td>{{report_state(report.state)}}</td></tr>
     {% endfor %}</tbody>
   </table>
-  <form class="report-actions" method="post" action="{{url_for('delete_reports', **filters)}}" style="margin-top:1rem">
+  <form class="report-actions" method="post" action="{{action}}" style="margin-top:1rem">
     """ + TOKEN + """
     <input type="hidden" name="confirmation" value="{{confirmation}}">
-    <button class="report-delete">確認移入回收桶</button>
+    <button class="report-delete">{{'確認永久刪除' if permanent else '確認移入回收桶'}}</button>
     <a href="{{back}}">取消</a>
   </form>
 </section>
@@ -1215,19 +1230,40 @@ REPORT_TRASH_TEMPLATE = REPORT_LIST_STYLE + """
 <h1>報告回收桶</h1>
 <a href="{{url_for('home', _anchor='reports-list')}}">返回報告清單</a>
 {% for message in messages %}<p role="status">{{message}}</p>{% endfor %}
+{% if pending_cleanup %}
+  <form method="post" class="report-actions" action="{{url_for('retry_report_attachment_cleanup')}}">
+    """ + TOKEN + """
+    <span>部分已刪除報告的附件仍待清理。</span>
+    <button>繼續清理附件</button>
+  </form>
+{% endif %}
 <section style="overflow:auto">
   {% if rows %}
+    <form id="report-selection" method="post" action="{{url_for('purge_reports')}}">
+      """ + TOKEN + """
+      <div class="report-list-heading">
+        <p class="muted">共 {{rows|length}} 筆</p>
+        <div class="report-actions">
+          <span id="report-selection-count" class="report-selection" aria-live="polite" hidden></span>
+          <button type="submit" id="report-bulk-delete" class="report-delete">批量刪除</button>
+        </div>
+      </div>
     <table>
-      <thead><tr><th scope="col">報告編號</th><th scope="col">專案</th><th scope="col">客戶</th><th scope="col">報告狀態</th><th scope="col">刪除時間（台灣）</th><th scope="col">操作</th></tr></thead>
+      <thead><tr>
+        <th scope="col"><span id="report-select-all-label">選取</span><input type="checkbox" class="report-select" id="report-select-all" aria-label="全選回收桶中的報告" hidden></th>
+        <th scope="col">報告編號</th><th scope="col">專案</th><th scope="col">客戶</th><th scope="col">報告狀態</th><th scope="col">刪除時間（台灣）</th><th scope="col">操作</th>
+      </tr></thead>
       <tbody>{% for report, title, customer in rows %}
-        <tr><td>{{report.id}}</td><td>{{title}}</td><td>{{customer}}</td><td>{{report_state(report.state)}}</td>
+        <tr>
+        <td><input type="checkbox" class="report-select" name="selected" value="{{report.id}}" aria-label="選取 {{title}}（{{report.id}}）"></td>
+        <td>{{report.id}}</td><td>{{title}}</td><td>{{customer}}</td><td>{{report_state(report.state)}}</td>
         <td><time datetime="{{report.trashed_at}}">{{trash_time(report.trashed_at)}}</time></td>
-        <td><form method="post" class="inline" action="{{url_for('restore_report', report_id=report.id)}}">
-          """ + TOKEN + """
-          <button aria-label="還原 {{title}}（{{report.id}}）">還原</button>
-        </form></td></tr>
+        <td><button type="submit" formaction="{{url_for('restore_report', report_id=report.id)}}"
+                    aria-label="還原 {{title}}（{{report.id}}）">還原</button></td></tr>
       {% endfor %}</tbody>
     </table>
+    </form>
+    """ + REPORT_SELECTION_SCRIPT + """
   {% else %}
     <p>回收桶目前沒有報告。</p>
   {% endif %}
@@ -1251,9 +1287,12 @@ def selected_report_ids():
     return sorted({int(value) for value in values})
 
 
-def owned_active_reports(conn, owner, ids):
+def owned_selected_reports(conn, owner, ids, *, trashed=False):
+    if trashed and "trashed_at" not in report_columns(conn):
+        return []
+    visibility = "reports.trashed_at IS NOT NULL" if trashed else active_reports(conn)
     return [dict(row) for row in conn.execute(
-        f"SELECT * FROM reports WHERE owner=? AND {active_reports(conn)} "
+        f"SELECT * FROM reports WHERE owner=? AND {visibility} "
         "AND id IN (SELECT value FROM json_each(?)) ORDER BY id",
         (owner, json.dumps(ids)),
     )]
@@ -1280,7 +1319,7 @@ def delete_reports():
         with db(write=True) as conn:
             if not current_account(conn):
                 abort(403)
-            rows = owned_active_reports(conn, owner, ids)
+            rows = owned_selected_reports(conn, owner, ids)
             if deletion_revisions(rows) != review["reports"]:
                 abort(409, "所選報告已有變更，請回總覽重新選取。")
             add_report_trash_columns(conn)
@@ -1297,11 +1336,12 @@ def delete_reports():
         flash("請先勾選要刪除的報告。")
         return redirect(back, code=303)
     with db() as conn:
-        rows = owned_active_reports(conn, owner, ids)
+        rows = owned_selected_reports(conn, owner, ids)
     if len(rows) != len(ids):
         abort(404, "部分報告已不存在或不在你的清單中。")
     return page(
-        TRASH_REVIEW_TEMPLATE, rows=trash_display_rows(rows), report_state=report_state, filters=filters, back=back,
+        TRASH_REVIEW_TEMPLATE, rows=trash_display_rows(rows), report_state=report_state, back=back,
+        permanent=False, action=url_for("delete_reports", **filters),
         confirmation=signer.dumps({"owner": owner, "reports": deletion_revisions(rows)}),
     )
 
@@ -1317,9 +1357,122 @@ def report_trash():
             "SELECT * FROM reports WHERE owner=? AND trashed_at IS NOT NULL ORDER BY trashed_at DESC, id DESC",
             (session["user"],),
         ).fetchall() if "trashed_at" in report_columns(conn) else []
+        pending_cleanup = pending_report_attachment_cleanup(conn, session["user"], limit=1)
     return page(
         REPORT_TRASH_TEMPLATE, rows=trash_display_rows(reports), report_state=report_state,
-        trash_time=trash_time, messages=get_flashed_messages(),
+        trash_time=trash_time, messages=get_flashed_messages(), pending_cleanup=pending_cleanup,
+    )
+
+
+def pending_report_attachment_cleanup(conn, owner, limit=24):
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='report_attachment_cleanup'",
+    ).fetchone():
+        return []
+    return [row["file"] for row in conn.execute(
+        "SELECT file FROM report_attachment_cleanup WHERE owner=? ORDER BY file LIMIT ?", (owner, limit),
+    )]
+
+
+def purge_selected_reports(conn, rows, owner):
+    ids = json.dumps([row["id"] for row in rows])
+    snapshots = [row["data"] for row in rows]
+    snapshots.extend(row["data"] for row in conn.execute(
+        "SELECT data FROM history WHERE report IN (SELECT value FROM json_each(?))", (ids,),
+    ))
+    files = {
+        item["file"] for snapshot in snapshots for item in json.loads(snapshot).get("_attachments", [])
+        if re.fullmatch(r"[A-Za-z0-9_-]+", item.get("file", ""))
+    }
+    conn.execute(SETTINGS_SCHEMA)
+    conn.execute(
+        "INSERT INTO settings(key,value) SELECT ?, CAST(MAX(id) AS TEXT) FROM reports WHERE id IN "
+        "(SELECT value FROM json_each(?)) ON CONFLICT(key) DO UPDATE SET value=excluded.value "
+        "WHERE CAST(excluded.value AS INTEGER) > CAST(settings.value AS INTEGER)",
+        (REPORT_ID_WATERMARK, ids),
+    )
+    conn.execute("DELETE FROM history WHERE report IN (SELECT value FROM json_each(?))", (ids,))
+    conn.execute("DELETE FROM reports WHERE id IN (SELECT value FROM json_each(?))", (ids,))
+    if files:
+        linked = {row["file"] for row in conn.execute(
+            """SELECT DISTINCT json_extract(attachment.value, '$.file') AS file
+               FROM (SELECT data FROM reports UNION ALL SELECT data FROM history) AS snapshots,
+                    json_each(snapshots.data, '$._attachments') AS attachment
+               WHERE json_extract(attachment.value, '$.file') IN (SELECT value FROM json_each(?))""",
+            (json.dumps(sorted(files)),),
+        )}
+        conn.execute(REPORT_ATTACHMENT_CLEANUP_SCHEMA)
+        conn.executemany("INSERT OR IGNORE INTO report_attachment_cleanup(file,owner) VALUES (?,?)",
+                         [(file, owner) for file in files - linked])
+
+
+def finish_report_attachment_cleanup(owner):
+    try:
+        with db() as conn:
+            files = pending_report_attachment_cleanup(conn, owner)
+        finished = []
+        deadline = time.monotonic() + 5
+        for file in files:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                store.discard_attachment(file)
+            except (OSError, StorageUnavailable):
+                app.logger.warning("Could not remove a purged report attachment.")
+                break
+            finished.append(file)
+        if finished:
+            with db(write=True) as conn:
+                conn.execute(
+                    "DELETE FROM report_attachment_cleanup WHERE owner=? AND file IN (SELECT value FROM json_each(?))",
+                    (owner, json.dumps(finished)),
+                )
+    except StorageUnavailable:
+        app.logger.warning("Could not update the report attachment cleanup queue.")
+
+
+@app.post("/reports/trash/attachments/cleanup")
+def retry_report_attachment_cleanup():
+    finish_report_attachment_cleanup(session["user"])
+    return redirect(url_for("report_trash"), code=303)
+
+
+@app.post("/reports/trash/purge")
+def purge_reports():
+    owner = session["user"]
+    back = url_for("report_trash")
+    signer = URLSafeTimedSerializer(app.secret_key, salt="report-permanent-deletion")
+    if "confirmation" in request.form:
+        try:
+            review = signer.loads(request.form["confirmation"], max_age=30 * 60)
+        except BadSignature:
+            abort(400, "永久刪除的確認已失效，請回回收桶重新選取。")
+        if review["owner"] != owner:
+            abort(403)
+        ids = [item[0] for item in review["reports"]]
+        with db(write=True) as conn:
+            if not current_account(conn):
+                abort(403)
+            rows = owned_selected_reports(conn, owner, ids, trashed=True)
+            if deletion_revisions(rows) != review["reports"]:
+                abort(409, "所選報告已有變更，請回回收桶重新選取。")
+            purge_selected_reports(conn, rows, owner)
+        finish_report_attachment_cleanup(owner)
+        flash(f"已永久刪除 {len(ids)} 筆報告。")
+        return redirect(back, code=303)
+
+    ids = selected_report_ids()
+    if not ids:
+        flash("請先勾選要永久刪除的報告。")
+        return redirect(back, code=303)
+    with db() as conn:
+        rows = owned_selected_reports(conn, owner, ids, trashed=True)
+    if len(rows) != len(ids):
+        abort(404, "部分報告已不存在或不在你的回收桶。")
+    return page(
+        TRASH_REVIEW_TEMPLATE, rows=trash_display_rows(rows), report_state=report_state, back=back,
+        permanent=True, action=url_for("purge_reports"),
+        confirmation=signer.dumps({"owner": owner, "reports": deletion_revisions(rows)}),
     )
 
 
@@ -1421,9 +1574,13 @@ def record_report(connection, report_id, data, state, comment, owner, source):
             (values, state, comment, stamp, report_id),
         )
     else:
+        connection.execute(SETTINGS_SCHEMA)
         report_id = connection.execute(
-            "INSERT INTO reports(owner,data,state,comment,source,updated) VALUES (?,?,?,?,?,?)",
-            (owner, values, state, comment, source, stamp),
+            """INSERT INTO reports(id,owner,data,state,comment,source,updated)
+               SELECT MAX(COALESCE(MAX(id),0), COALESCE(
+                   (SELECT CAST(value AS INTEGER) FROM settings WHERE key=?), 0
+               )) + 1, ?, ?, ?, ?, ?, ? FROM reports""",
+            (REPORT_ID_WATERMARK, owner, values, state, comment, source, stamp),
         ).lastrowid
     connection.execute(
         "INSERT INTO history(report,actor,stamp,data,state,comment) VALUES (?,?,?,?,?,?)",

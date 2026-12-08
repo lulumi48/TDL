@@ -201,10 +201,14 @@ class Database:
         if not self.file_id:
             (self.path.parent / "attachments" / file_id).unlink(missing_ok=True)
             return
-        response = self.http.patch(
-            f"{DRIVE_API}/{file_id}", json={"trashed": True}, timeout=(8, 15)
-        )
-        response.raise_for_status()
+        try:
+            response = self.http.patch(
+                f"{DRIVE_API}/{file_id}", json={"trashed": True}, timeout=(8, 15)
+            )
+            if response.status_code not in (404, 410):
+                response.raise_for_status()
+        except (RequestException, GoogleAuthError):
+            raise StorageUnavailable("Could not move a report attachment to Google Drive trash.") from None
 
     @contextmanager
     def transaction(self, write=False):
