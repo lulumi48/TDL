@@ -993,10 +993,25 @@ REPORT_LIST_STYLE = """
 .report-delete:disabled {opacity:.54; cursor:default}
 .report-delete-row {background:white; border:1px solid #e1aab1; color:#a12936; padding:.37rem .65rem}
 .report-select {width:auto; min-width:18px; min-height:18px; accent-color:#245d98}
+.report-select-all-control {display:inline-flex; align-items:center; gap:.35rem; margin:0; white-space:nowrap}
+.report-select-all-control[hidden] {display:none}
 .report-selection {white-space:nowrap}
 .report-updated {white-space:nowrap}
 .report-group {overflow:auto}
 .report-group-shortcuts a:hover {text-decoration:underline}
+.report-customer {border:1px solid #dce5ed; border-radius:8px; margin:.55rem 0}
+.report-customer summary {display:flex; align-items:center; gap:.65rem; cursor:pointer; padding:.7rem .85rem; border-radius:8px; background:#f6f9fc}
+.report-customer summary::marker {content:""}
+.report-customer summary::-webkit-details-marker {display:none}
+.report-customer summary:hover {background:#eef4f9}
+.report-customer summary:focus-visible {outline:2px solid #245d98; outline-offset:-2px}
+.report-customer[open] summary {border-radius:8px 8px 0 0}
+.report-customer-name {overflow-wrap:anywhere}
+.report-customer-count {margin-left:auto; white-space:nowrap}
+.report-customer-toggle {display:grid; place-items:center; flex:none; width:1.4rem; height:1.4rem; border:1px solid #cad9e6; border-radius:5px; background:white; color:#245d98; font-weight:700}
+.report-customer-toggle::before {content:"＋"}
+.report-customer[open] .report-customer-toggle::before {content:"−"}
+.report-customer-table {overflow:auto}
 </style>
 """
 
@@ -1015,9 +1030,11 @@ REPORT_SELECTION_SCRIPT = """
       for (const action of bulkActions) action.disabled = count === 0;
       countLabel.textContent = `已選取 ${count} 筆`;
     }
-    selectAll.hidden = false;
+    const selectAllControl = list.querySelector("[data-report-select-all-control]") || selectAll;
+    selectAllControl.hidden = false;
     countLabel.hidden = false;
-    list.querySelector("[data-report-select-all-label]").hidden = true;
+    const selectAllLabel = list.querySelector("[data-report-select-all-label]");
+    if (selectAllLabel) selectAllLabel.hidden = true;
     list.addEventListener("change", event => {
       if (event.target === selectAll) for (const item of selectedItems) item.checked = selectAll.checked;
       syncReportSelection();
@@ -1134,6 +1151,10 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
     <div><h2 id="{{section_id}}-title">{{state}}報告</h2><p class="muted">共 {{rows|length}} 筆</p></div>
     {% if can_manage_reports %}
       <div class="report-actions">
+        <label class="report-select-all-control" data-report-select-all-control hidden>
+          <input type="checkbox" class="report-select" data-report-select-all aria-label="全選自己的{{state}}報告（含收合）">
+          全選本區（含收合）
+        </label>
         <span data-report-selection-count class="report-selection" aria-live="polite" hidden></span>
         {% if state == '草稿' %}
         <button type="submit" formaction="{{url_for('complete_reports', **export_filters)}}"
@@ -1144,30 +1165,41 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
     {% endif %}
   </div>
   {% if rows %}
-  <table>
-    <thead><tr>
-      {% if can_manage_reports %}<th scope="col"><span data-report-select-all-label>選取</span><input type="checkbox" class="report-select" data-report-select-all aria-label="全選自己的{{state}}報告" hidden></th>{% endif %}
-      <th scope="col">人員</th><th scope="col">客戶</th><th scope="col">專案</th><th scope="col" aria-sort="descending">更新日期</th><th scope="col">執行狀態</th>{% if admin %}<th scope="col">報告月份</th>{% endif %}<th scope="col">操作</th>
-    </tr></thead>
-    <tbody>
-      {% for r,d in rows %}
-        {% set title = report_title(r,d) %}
-        <tr>
-          {% if can_manage_reports %}
-            <td>{% if r.owner == session.user %}<input type="checkbox" class="report-select" name="selected" value="{{r.id}}" aria-label="選取 {{title}}（{{r.id}}）">{% endif %}</td>
-          {% endif %}
-          <td>{{r.owner}}</td><td>{{d['客戶名稱']}}</td><td>{{title}}</td>
-          {% set updated = updated_dates[r.id] %}
-          <td class="report-updated">{% if updated %}<time datetime="{{updated.isoformat()}}" title="系統最後更新（台灣時間）">{{updated.strftime('%Y-%m-%d %H:%M')}}</time>{% else %}—{% endif %}</td>
-          <td>{{d['執行狀態']}}</td>{% if admin %}<td>{{report_month(r,d)}}</td>{% endif %}
-          <td><div class="report-actions">
-            <a href="{{url_for('edit', i=r.id)}}">{% if r.owner != session.user %}查看{% elif state == '草稿' %}編輯{% else %}查看／編輯{% endif %}</a>
-            {% if r.owner == session.user %}<button type="submit" name="single" value="{{r.id}}" class="report-delete-row" aria-label="刪除 {{title}}（{{r.id}}）">刪除</button>{% endif %}
-          </div></td>
-        </tr>
-      {% endfor %}
-    </tbody>
-  </table>
+    {% for customer, projects in customer_groups[state] %}
+      <details class="report-customer">
+        <summary>
+          <span class="report-customer-toggle" aria-hidden="true"></span>
+          <strong class="report-customer-name">{{customer or '未填客戶'}}</strong>
+          <span class="muted report-customer-count">{{projects|length}} 筆報告</span>
+        </summary>
+        <div class="report-customer-table">
+          <table aria-label="{{customer or '未填客戶'}}的{{state}}報告">
+            <thead><tr>
+              {% if can_manage_reports %}<th scope="col">選取</th>{% endif %}
+              <th scope="col">人員</th><th scope="col">專案</th><th scope="col" aria-sort="descending">更新日期</th><th scope="col">執行狀態</th>{% if admin %}<th scope="col">報告月份</th>{% endif %}<th scope="col">操作</th>
+            </tr></thead>
+            <tbody>
+              {% for r,d in projects %}
+                {% set title = report_title(r,d) %}
+                <tr>
+                  {% if can_manage_reports %}
+                    <td>{% if r.owner == session.user %}<input type="checkbox" class="report-select" name="selected" value="{{r.id}}" aria-label="選取 {{title}}（{{r.id}}）">{% endif %}</td>
+                  {% endif %}
+                  <td>{{r.owner}}</td><td>{{title}}</td>
+                  {% set updated = updated_dates[r.id] %}
+                  <td class="report-updated">{% if updated %}<time datetime="{{updated.isoformat()}}" title="系統最後更新（台灣時間）">{{updated.strftime('%Y-%m-%d %H:%M')}}</time>{% else %}—{% endif %}</td>
+                  <td>{{d['執行狀態']}}</td>{% if admin %}<td>{{report_month(r,d)}}</td>{% endif %}
+                  <td><div class="report-actions">
+                    <a href="{{url_for('edit', i=r.id)}}">{% if r.owner != session.user %}查看{% elif state == '草稿' %}編輯{% else %}查看／編輯{% endif %}</a>
+                    {% if r.owner == session.user %}<button type="submit" name="single" value="{{r.id}}" class="report-delete-row" aria-label="刪除 {{title}}（{{r.id}}）">刪除</button>{% endif %}
+                  </div></td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    {% endfor %}
   {% else %}
     <p>目前沒有符合條件的{{state}}報告。</p>
   {% endif %}
@@ -1188,6 +1220,15 @@ def overview_filters(manager):
     if manager:
         keys += ("owner", "from_month", "to_month")
     return {key: request.args[key] for key in keys if request.args.get(key)}
+
+
+def group_reports_by_customer(reports):
+    customers = {}
+    for row, data in reports:
+        name = " ".join(str(data["客戶名稱"] or "").split())
+        _, projects = customers.setdefault(search_key(name), (name, []))
+        projects.append((row, data))
+    return list(customers.values())
 
 
 @app.get("/")
@@ -1215,6 +1256,7 @@ def home():
             manageable_groups.add(state)
     return page(
         HOME_TEMPLATE, report_groups=report_groups, report_group_anchors=REPORT_GROUP_ANCHORS, admin=manager,
+        customer_groups={state: group_reports_by_customer(rows) for state, rows in report_groups.items()},
         messages=get_flashed_messages(), report_title=report_title,
         manageable_groups=manageable_groups,
         customers=customer_statistics(reports) if manager else None,
