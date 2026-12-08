@@ -1123,7 +1123,8 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
     {% if can_manage_reports %}
       <div class="report-actions">
         <span id="report-selection-count" class="report-selection" aria-live="polite" hidden></span>
-        <button type="submit" formaction="{{url_for('complete_reports', **export_filters)}}" data-report-bulk-action>批量已完成</button>
+        <button type="submit" formaction="{{url_for('complete_reports', **export_filters)}}"
+                data-report-bulk-action title="將選取的草稿報告改為完成">批量已完成</button>
         <button type="submit" id="report-bulk-delete" class="report-delete" data-report-bulk-action>批量刪除</button>
       </div>
     {% endif %}
@@ -1308,7 +1309,7 @@ def complete_reports():
     back = url_for("home", _anchor="reports-list", **overview_filters(admin()))
     ids = selected_report_ids()
     if not ids:
-        flash("請先勾選要標記為已完成的報告。")
+        flash("請先勾選要改為完成的草稿報告。")
         return redirect(back, code=303)
 
     owner = session["user"]
@@ -1320,15 +1321,14 @@ def complete_reports():
         if len(rows) != len(ids):
             abort(404, "部分報告已不存在或不在你的清單中。")
         for report in rows:
-            data = json.loads(report["data"])
-            if data.get("執行狀態") == "已完成":
+            if report_state(report["state"]) == "完成":
                 continue
-            data["執行狀態"] = "已完成"
-            record_report(conn, report["id"], data, report["state"], report["comment"], owner, report["source"])
+            data = json.loads(report["data"])
+            record_report(conn, report["id"], data, "完成", report["comment"], owner, report["source"])
             changed += 1
-    messages = [f"已將 {changed} 筆報告的執行狀態設為已完成。"] if changed else []
+    messages = [f"已將 {changed} 筆草稿報告改為完成。"] if changed else []
     if unchanged := len(ids) - changed:
-        messages.append(f"{unchanged} 筆報告原已是已完成。")
+        messages.append(f"{unchanged} 筆報告原本已完成。")
     flash(" ".join(messages))
     return redirect(back, code=303)
 
