@@ -28,6 +28,8 @@ PROJECT_FIELDS = ("專案名稱", "專案內容", "進度說明")
 DETAIL_FIELDS = ("專案內容", "進度說明", "備註")
 TOTAL_LABELS = {"合計", "小計", "總計", "total", "subtotal", "grandtotal"}
 SUMMARY_SHEETS = {"客戶統計", "客戶分析", "業績對應"}
+DITTO = {"同上", "續上", "续上", "〃", "↑"}
+CONTENT_PROGRESS = ("專案內容", "進度說明")
 
 ALIASES = {
     "專案類別": ("項目類別", "專案分類", "報告類別"),
@@ -36,8 +38,14 @@ ALIASES = {
     "客戶狀態": ("客戶狀況",),
     "客戶類型": ("客戶分類", "客戶類別", "客戶別", "客户类型", "Customer Type"),
     "專案名稱": ("專案", "項目", "項目名稱", "项目", "项目名称", "計畫名稱", "Project", "Project Name", "Project Title"),
-    "專案內容": ("工作內容", "專案說明", "項目內容", "项目内容", "報告內容", "Project Description"),
-    "進度說明": ("專案進度", "工作進度", "進度", "進度描述", "进度说明", "Progress"),
+    "專案內容": ("工作內容", "專案說明", "項目內容", "项目内容", "项目说明", "專案摘要",
+               "案件內容", "報告內容", "需求說明", "Project Description", "Scope of Work"),
+    "進度說明": ("專案進度", "工作進度", "進度", "進度描述", "進度備註", "進度更新", "進度說明與備註",
+               "進度及說明", "進展說明", "進展", "專案執行進度", "執行進度說明", "執行情形", "進度摘要", "目前進度", "最新進度",
+               "實際進度", "處理進度", "追蹤進度", "開發進度", "本週進度", "本周進度", "本月進度",
+               "本週工作進度", "上週進度", "進度回報", "进度说明", "项目进度", "工作进度", "目前进度",
+               "本周进度", "最新进展", "Progress", "Progress Update", "Progress Notes", "Project Progress",
+               "Status Update", "Status Notes", "Update Notes", "Weekly Update"),
     "執行狀態": ("執行進度", "專案狀態", "工作狀態", "狀態"),
     "工程": ("工程廠", "廠別", "負責廠"),
     "工程負責": ("工程負責人", "工程人員"),
@@ -116,15 +124,77 @@ def cell_text(value):
 
 
 def lookup_fields(fields):
-    labels = {label_key(field): field for field in fields}
+    labels = {label_key(field): (field,) for field in fields}
     for field in fields:
         for alias in ALIASES.get(field, ()):
-            labels.setdefault(label_key(alias), field)
+            labels.setdefault(label_key(alias), (field,))
     return labels
 
 
+def header_label(value, labels):
+    if not isinstance(value, str) or len(value) > 100:
+        return ()
+    text = unicodedata.normalize("NFKC", value).strip()
+    key = label_key(text)
+    if key in labels:
+        return labels[key]
+    base = re.sub(r"^\d{1,4}(?:[./-]\d{1,2}){1,2}\s*", "", text)
+    base = re.sub(r"(?:\s*\([^()]*\)|\s*\d{1,4}(?:[./-]\d{1,2}){1,2})+$", "", base)
+    key = label_key(base)
+    if key in labels:
+        return labels[key]
+    if re.fullmatch(
+        r"(?:專案內容|工作內容|項目內容|项目内容|projectdescription)(?:及|與|和|暨|and)?"
+        r"(?:進度|進度說明|工作進度|进度说明|progress|progressupdate)",
+        key,
+    ):
+        return tuple(field for field in CONTENT_PROGRESS if field in labels)
+    return ()
+
+
 def header_fields(row, labels):
-    return {index: labels[key] for index, value in enumerate(row) if (key := label_key(value)) in labels}
+    columns = {index: fields for index, value in enumerate(row) if (fields := header_label(value, labels))}
+    if "進度說明" in labels and any(label_key(row[index]) == "執行狀態" for index in columns):
+        for index in columns:
+            if label_key(row[index]) == "執行進度":
+                columns[index] = ("進度說明",)
+    return columns
+
+
+def column_fields(columns):
+    return {field for fields in columns.values() for field in fields}
+
+
+SECTION_TITLE = re.compile(
+    r"(?im)^\s*(專案內容|工作內容|項目內容|项目内容|進度說明|進度|工作進度|进度说明|"
+    r"project description|progress(?: update)?)\s*[:：][ \t]*"
+)
+
+
+def detail_values(fields, value, labels):
+    if fields != CONTENT_PROGRESS:
+        return ((field, value) for field in fields)
+    markers = list(SECTION_TITLE.finditer(value))
+    if not markers:
+        return ((field, value) for field in fields)
+    chunks = [("專案內容", value[:markers[0].start()].strip())]
+    for i, marker in enumerate(markers):
+        stop = markers[i + 1].start() if i + 1 < len(markers) else len(value)
+        for field in header_label(marker[1], labels):
+            chunks.append((field, value[marker.end():stop].strip()))
+    return chunks
+
+
+def collect_value(values, field, text):
+    if not text:
+        return
+    entries = values.setdefault(field, [])
+    if text not in entries and (field in DETAIL_FIELDS or not entries):
+        entries.append(text)
+
+
+def flat_values(values):
+    return {field: "\n".join(entries) for field, entries in values.items()}
 
 
 def project_row(values):
@@ -135,9 +205,9 @@ def project_row(values):
 
 def merged_values(grid, columns, merges, header_number):
     shared = {}
-    for first_col, first_row, last_col, last_row in merges:
+    for first_col, first_row, _, last_row in merges:
         column = first_col - 1
-        if first_col != last_col or column not in columns or not header_number < first_row < last_row:
+        if column not in columns or not header_number < first_row < last_row:
             continue
         if first_row > len(grid) or column >= len(grid[first_row - 1]):
             continue
@@ -158,9 +228,10 @@ def sheet_reports(sheet, grid, merges, labels):
     ]
     if not candidates:
         return
-    header_number, header, columns = max(
-        candidates,
-        key=lambda group: (bool(set(PROJECT_FIELDS).intersection(group[2].values())), len(set(group[2].values()))),
+    strong = [entry for entry in candidates if len(entry[2]) >= 2
+              and set(PROJECT_FIELDS).intersection(column_fields(entry[2]))]
+    header_number, header, columns = strong[0] if strong else max(
+        candidates, key=lambda group: (bool(set(PROJECT_FIELDS).intersection(column_fields(group[2]))), len(group[2])),
     )
     header_keys = {label_key(value) for value in header}
     if sheet in SUMMARY_SHEETS and header_keys.intersection(("報告數", "系統編號")):
@@ -171,56 +242,80 @@ def sheet_reports(sheet, grid, merges, labels):
         vertical = {}
         first_value_row = 0
         for row_number, row in enumerate(grid, 1):
-            values = [value for value in row if cell_text(value)]
-            if len(values) == 2 and label_key(values[0]) in labels and label_key(values[1]) not in labels:
-                vertical.setdefault(labels[label_key(values[0])], cell_text(values[1]))
+            values = [cell_text(value) for value in row if cell_text(value)]
+            if len(values) == 2 and (fields := header_label(values[0], labels)) and not header_label(values[1], labels):
+                for field, text in detail_values(fields, values[1], labels):
+                    collect_value(vertical, field, text)
                 first_value_row = first_value_row or row_number
+        vertical = flat_values(vertical)
         if len(vertical) > 1 and project_row(vertical):
             yield ExcelRow(sheet, first_value_row, vertical)
             return
 
     single_column_sheet = len(columns) == 1 and sum(bool(cell_text(value)) for value in header) == 1
-    if not set(PROJECT_FIELDS).intersection(columns.values()) or (len(columns) < 2 and not single_column_sheet):
+    if not set(PROJECT_FIELDS).intersection(column_fields(columns)) or (len(columns) < 2 and not single_column_sheet):
         return
 
+    merges = tuple(merges)
     shared = merged_values(grid, columns, merges, header_number)
     reports = {}
+    previous = None
     for number, row in enumerate(grid[header_number:], header_number + 1):
         repeated = header_fields(row, labels)
-        if repeated and all(repeated.get(index) == field for index, field in columns.items()):
+        if repeated and (
+            repeated == columns
+            or (len(repeated) >= 2 and set(PROJECT_FIELDS).intersection(column_fields(repeated))
+                and len(repeated) * 2 >= sum(bool(cell_text(value)) for value in row))
+        ):
+            if repeated != columns:
+                columns = repeated
+                shared = merged_values(grid, columns, merges, number)
+            previous = None
             continue
         values = {}
+        raw_fields = set()
         project_number = number
-        raw_project = False
-        raw_note = False
-        for column, field in columns.items():
+        ditto = False
+        for column, fields in columns.items():
             value = cell_text(row[column]) if column < len(row) else ""
-            if value and field in PROJECT_FIELDS:
-                raw_project = True
-            if value and field == "備註":
-                raw_note = True
-            if not value and (entry := shared.get((number, column))):
+            if value in DITTO and fields == ("專案名稱",):
+                ditto = True
+                continue
+            if value:
+                raw_fields.update(fields)
+            elif entry := shared.get((number, column)):
                 anchor, value = entry
-                if field == "專案名稱":
+                if fields == ("專案名稱",):
                     project_number = anchor
             if value:
-                values.setdefault(field, value)
-        if not (raw_project or (project_number != number and raw_note)) or not project_row(values):
+                for field, text in detail_values(fields, value, labels):
+                    collect_value(values, field, text)
+        flattened = flat_values(values)
+        prior = reports.get(previous, {})
+        same_customer = not flattened.get("客戶名稱") or values["客戶名稱"] == prior.get("客戶名稱")
+        progress_only = (
+            raw_fields.intersection(("進度說明", "備註"))
+            and not raw_fields.intersection(("專案名稱", "專案內容"))
+        )
+        if (project_number == number and prior.get("專案名稱") and same_customer
+                and (ditto or progress_only) and column_fields(columns).intersection(("專案名稱",))):
+            project_number = previous
+        if not project_row(flattened) and not (
+            project_number != number and prior and raw_fields == {"備註"}
+        ):
+            previous = None
+            continue
+        if not (raw_fields.intersection(PROJECT_FIELDS) or
+                (project_number != number and "備註" in raw_fields)):
             continue
         combined = reports.setdefault(project_number, {})
-        for field, text in values.items():
-            if field in DETAIL_FIELDS:
-                entries = combined.setdefault(field, [])
-                if text not in entries:
-                    entries.append(text)
-            else:
-                combined.setdefault(field, text)
+        for field, entries in values.items():
+            for text in entries:
+                collect_value(combined, field, text)
+        previous = project_number
 
     for number, values in reports.items():
-        yield ExcelRow(sheet, number, {
-            field: "\n".join(value) if field in DETAIL_FIELDS else value
-            for field, value in values.items()
-        })
+        yield ExcelRow(sheet, number, flat_values(values))
 
 
 def xlsx_merges(sheet):
