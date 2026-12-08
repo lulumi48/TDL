@@ -1004,12 +1004,12 @@ REPORT_SELECTION_SCRIPT = """
   const selectAll = document.getElementById("report-select-all");
   const selectedItems = [...list.querySelectorAll('input[name="selected"]')];
   const countLabel = document.getElementById("report-selection-count");
-  const deleteSelected = document.getElementById("report-bulk-delete");
+  const bulkActions = list.querySelectorAll("[data-report-bulk-action]");
   function syncReportSelection() {
     const count = selectedItems.filter(item => item.checked).length;
     selectAll.checked = count === selectedItems.length;
     selectAll.indeterminate = count > 0 && count < selectedItems.length;
-    deleteSelected.disabled = count === 0;
+    for (const action of bulkActions) action.disabled = count === 0;
     countLabel.textContent = `已選取 ${count} 筆`;
   }
   selectAll.hidden = false;
@@ -1032,7 +1032,6 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
   <a href="{{url_for('report_trash')}}">報告回收桶</a>
   {% if admin %}<a class="btn" href="{{url_for('users')}}">使用者清單</a>{% endif %}
 </div>
-{% for message in messages %}<p role="status">{{message}}</p>{% endfor %}
 <section aria-labelledby="follow-up-title" style="overflow:auto">
   <h2 id="follow-up-title">下階段追蹤日期</h2>
   {% if follow_ups %}
@@ -1117,13 +1116,15 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
   </section>
 {% endif %}
 <section id="reports-list" aria-labelledby="reports-title" style="overflow:auto">
+  {% for message in messages %}<p role="status">{{message}}</p>{% endfor %}
   {% if can_manage_reports %}<form id="report-selection" method="post" action="{{url_for('delete_reports', **export_filters)}}">""" + TOKEN + """{% endif %}
   <div class="report-list-heading">
     <div><h2 id="reports-title">報告清單</h2><p class="muted">共 {{rr|length}} 筆</p></div>
     {% if can_manage_reports %}
       <div class="report-actions">
         <span id="report-selection-count" class="report-selection" aria-live="polite" hidden></span>
-        <button type="submit" id="report-bulk-delete" class="report-delete">批量刪除</button>
+        <button type="submit" formaction="{{url_for('complete_reports', **export_filters)}}" data-report-bulk-action>批量已完成</button>
+        <button type="submit" id="report-bulk-delete" class="report-delete" data-report-bulk-action>批量刪除</button>
       </div>
     {% endif %}
   </div>
@@ -1245,7 +1246,7 @@ REPORT_TRASH_TEMPLATE = REPORT_LIST_STYLE + """
         <p class="muted">共 {{rows|length}} 筆</p>
         <div class="report-actions">
           <span id="report-selection-count" class="report-selection" aria-live="polite" hidden></span>
-          <button type="submit" id="report-bulk-delete" class="report-delete">批量刪除</button>
+          <button type="submit" id="report-bulk-delete" class="report-delete" data-report-bulk-action>批量刪除</button>
         </div>
       </div>
     <table>
@@ -1300,6 +1301,36 @@ def owned_selected_reports(conn, owner, ids, *, trashed=False):
 
 def deletion_revisions(rows):
     return [[row["id"], row["updated"], row.get("trash_revision")] for row in rows]
+
+
+@app.post("/reports/complete")
+def complete_reports():
+    back = url_for("home", _anchor="reports-list", **overview_filters(admin()))
+    ids = selected_report_ids()
+    if not ids:
+        flash("請先勾選要標記為已完成的報告。")
+        return redirect(back, code=303)
+
+    owner = session["user"]
+    changed = 0
+    with db(write=True) as conn:
+        if not current_account(conn):
+            abort(403)
+        rows = owned_selected_reports(conn, owner, ids)
+        if len(rows) != len(ids):
+            abort(404, "部分報告已不存在或不在你的清單中。")
+        for report in rows:
+            data = json.loads(report["data"])
+            if data.get("執行狀態") == "已完成":
+                continue
+            data["執行狀態"] = "已完成"
+            record_report(conn, report["id"], data, report["state"], report["comment"], owner, report["source"])
+            changed += 1
+    messages = [f"已將 {changed} 筆報告的執行狀態設為已完成。"] if changed else []
+    if unchanged := len(ids) - changed:
+        messages.append(f"{unchanged} 筆報告原已是已完成。")
+    flash(" ".join(messages))
+    return redirect(back, code=303)
 
 
 @app.post("/reports/delete")
