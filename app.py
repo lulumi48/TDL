@@ -935,9 +935,22 @@ SEARCH_FIELDS = {
 }
 
 
-def filter_reports(visible, months=("", "")):
+def registered_report_owners():
+    with db() as conn:
+        enabled = " WHERE deleted=0" if "deleted" in user_columns(conn) else ""
+        return {
+            row["name"]: row["display"]
+            for row in conn.execute(f"SELECT name, display FROM users{enabled} ORDER BY name COLLATE NOCASE, name")
+        }
+
+
+def filter_reports(visible, months=("", ""), *, owner_accounts=None):
     find_keyword = search_matcher(request.args.get("q", ""), exact=request.args.get("search_mode") == "phrase")
-    find_owner = search_matcher(request.args.get("owner", ""))
+    owner = request.args.get("owner", "")
+    if owner and owner_accounts is None and admin():
+        owner_accounts = registered_report_owners()
+    exact_owner = owner in (owner_accounts or {})
+    find_owner = search_matcher(owner)
     field = request.args.get("search_field", "")
     state = request.args.get("state", "")
     state = LEGACY_REPORT_STATES.get(state, state)
@@ -952,7 +965,8 @@ def filter_reports(visible, months=("", "")):
             if not month or (start and month < start) or (end and month > end):
                 continue
         values = (data[field],) if field and field in SEARCH_FIELDS else (*personnel, status, *data.values())
-        if find_state((status,)) and find_owner(personnel) and find_keyword(values):
+        owner_matches = row["owner"] == owner if exact_owner else find_owner(personnel)
+        if find_state((status,)) and owner_matches and find_keyword(values):
             reports.append((row, data))
     return reports
 
@@ -1100,7 +1114,19 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
           <option value="phrase" {% if request.args.get('search_mode') == 'phrase' %}selected{% endif %}>精確詞組</option>
         </select>
       </label>
-      {% if admin %}<label>人員帳號或姓名<input name="owner" value="{{request.args.get('owner','')}}"></label>{% endif %}
+      {% if admin %}
+        <label>人員帳號或姓名
+          <select name="owner">
+            <option value="">全部人員</option>
+            {% if selected_owner and selected_owner not in owner_accounts %}
+              <option value="{{selected_owner}}" selected>原篩選（{{selected_owner}}）</option>
+            {% endif %}
+            {% for account, display in owner_accounts.items() %}
+              <option value="{{account}}" {% if selected_owner == account %}selected{% endif %}>{{display ~ '（' ~ account ~ '）' if display and display != account else account}}</option>
+            {% endfor %}
+          </select>
+        </label>
+      {% endif %}
       <label>報告狀態
         <select name="state">
           <option value="">全部</option>
@@ -1235,6 +1261,7 @@ def group_reports_by_customer(reports):
 def home():
     accessible = accessible_reports()
     manager = admin()
+    owner_accounts = registered_report_owners() if manager else {}
     month_error = ""
     months = ("", "")
     if manager:
@@ -1242,7 +1269,7 @@ def home():
             months = month_range()
         except ValueError as error:
             month_error = str(error)
-    reports = filter_reports(accessible, months)
+    reports = filter_reports(accessible, months, owner_accounts=owner_accounts)
     updated_dates = {row["id"]: report_updated_at(row) for row, _ in reports}
     reports.sort(key=lambda item: (
         updated_dates[item[0]["id"]] or datetime.datetime.min.replace(tzinfo=TAIPEI), item[0]["id"],
@@ -1257,6 +1284,7 @@ def home():
     return page(
         HOME_TEMPLATE, report_groups=report_groups, report_group_anchors=REPORT_GROUP_ANCHORS, admin=manager,
         customer_groups={state: group_reports_by_customer(rows) for state, rows in report_groups.items()},
+        owner_accounts=owner_accounts, selected_owner=request.args.get("owner", ""),
         messages=get_flashed_messages(), report_title=report_title,
         manageable_groups=manageable_groups,
         customers=customer_statistics(reports) if manager else None,
