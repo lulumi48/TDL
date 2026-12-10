@@ -21,12 +21,20 @@ from zoneinfo import ZoneInfo
 
 import click
 import openpyxl
+from openpyxl.cell.rich_text import CellRichText, TextBlock
+from openpyxl.cell.text import InlineFont
+from openpyxl.comments import Comment
+from openpyxl.drawing.image import Image as ExcelImage
+from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
+from openpyxl.drawing.xdr import XDRPositiveSize2D
+from openpyxl.utils.units import pixels_to_EMU, pixels_to_points
+from openpyxl.worksheet.hyperlink import Hyperlink
 from flask import (
     Flask, abort, flash, g, get_flashed_messages, redirect, render_template_string,
     request, send_file, session, url_for,
 )
 from itsdangerous import BadSignature, URLSafeTimedSerializer
-from PIL import Image
+from PIL import Image, ImageOps
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -2740,6 +2748,8 @@ def manager_sheets(workbook, reports):
 EXPORT_DATE_FIELDS = (OPENING_DATE, "更新日期", "預計結案日期", FOLLOW_UP_DATE)
 EXPORT_LONG_FIELDS = ("專案內容", "進度說明", "備註", "圖", "來源")
 EXPORT_WIDTHS = {"圖": 39.6, "備註": 24, "來源": 28, "系統更新時間": 35}
+EXPORT_WRAPPED_FIELDS = (*RICH_FIELDS, "專案名稱", "備註", "圖")
+EXCEL_ROW_HEIGHT = 409
 
 
 @cache
@@ -2772,7 +2782,143 @@ def wrapped_lines(text, width, font_size):
     return lines
 
 
-def write_report_table(sheet, reports, layout, monthly=False):
+def set_excel_text(cell, text, runs=(), start=0):
+    if not runs:
+        cell.value = text
+        cell.data_type = "s"
+        return
+    parts = []
+    position = 0
+    end = start + len(text)
+    base = cell.font
+    for run in runs:
+        finish = position + len(run["text"])
+        chunk = run["text"][max(0, start - position):min(finish, end) - position] if finish > start else ""
+        if chunk:
+            color = "FF" + run["color"][1:] if run.get("color") else base.color
+            parts.append(TextBlock(InlineFont(
+                rFont=base.name, sz=base.sz, family=base.family, color=color,
+                b=run.get("bold", base.b), i=run.get("italic", base.i),
+                u="single" if run.get("underline") else base.u,
+            ), chunk))
+        if finish >= end:
+            break
+        position = finish
+    cell.value = CellRichText(parts)
+
+
+def excel_cell_text(text):
+    prefix = text.encode("utf-16-le")[:65534].decode("utf-16-le", errors="ignore")
+    if prefix.count("\n") > 253:
+        prefix = "\n".join(prefix.split("\n", 254)[:254])
+    return prefix
+
+
+def excel_text_chunks(text):
+    start = breaks = 0
+    for index, char in enumerate(text):
+        if index - start == 480 or breaks == 12:
+            yield start, text[start:index]
+            start, breaks = index, 0
+        breaks += char == "\n"
+    if start < len(text):
+        yield start, text[start:]
+
+
+def write_full_text_sheet(workbook, overflow):
+    if not overflow:
+        return None
+    sheet = workbook.create_sheet("完整文字")
+    sheet.append(["報告編號", "欄位", "分段", "全文"])
+    for cell, width in zip(sheet[1], (16, 20, 10, 108)):
+        cell.font = openpyxl.styles.Font(bold=True, color="FFFFFF")
+        cell.fill = openpyxl.styles.PatternFill("solid", fgColor="23466D")
+        sheet.column_dimensions[cell.column_letter].width = width
+    sheet.freeze_panes = "D2"
+    locations = {}
+    for source, report_id, label, text, runs in overflow:
+        key = (report_id, label)
+        if key not in locations:
+            locations[key] = sheet.max_row + 1
+            for part, (start, chunk) in enumerate(excel_text_chunks(text), 1):
+                sheet.append([report_id, label, part])
+                cell = sheet.cell(sheet.max_row, 4)
+                cell.alignment = openpyxl.styles.Alignment(wrap_text=True, vertical="top")
+                set_excel_text(cell, chunk, runs, start)
+                sheet.row_dimensions[cell.row].height = wrapped_lines(chunk, 108, 11) * 16 + 5
+        target = openpyxl.utils.quote_sheetname(sheet.title)
+        source.hyperlink = Hyperlink(
+            ref=source.coordinate, location=f"{target}!D{locations[key]}", tooltip="查看完整文字",
+        )
+        source.comment = Comment(f"這段文字較長，點擊儲存格可在「{sheet.title}」工作表查看全文。", "TDL")
+    sheet.auto_filter.ref = sheet.dimensions
+    return sheet
+
+
+def cache_excel_picture(file, image_cache, directory, content=None):
+    if file not in image_cache:
+        try:
+            if content is None:
+                content = store.read_attachment(file)
+            with Image.open(io.BytesIO(content), formats=list(IMAGE_TYPES)) as original:
+                image = ImageOps.exif_transpose(original)
+                image.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+                if image.mode not in ("RGB", "RGBA", "L", "LA", "P"):
+                    image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+                filename = Path(directory) / f"{len(image_cache)}.png"
+                image.save(filename, format="PNG")
+        except (OSError, SyntaxError, Image.DecompressionBombError):
+            filename = None
+        image_cache[file] = filename
+    return image_cache[file]
+
+
+def write_excel_pictures(sheet, cell, pictures, width, font_size):
+    if not pictures:
+        return 0
+    captions = str(cell.value or "")
+    unavailable = [name for name, filename in pictures if filename is None]
+    if unavailable:
+        captions = "\n".join(filter(None, (captions, *(f"無法讀取圖片｜{name}" for name in unavailable))))
+    files = [filename for _, filename in pictures if filename is not None]
+    caption_height = wrapped_lines(captions, width, font_size) * (font_size + 4) + 5
+    if caption_height > 125:
+        cell.comment = Comment(captions, "TDL")
+        captions = f"{len(pictures)} 張圖片，檔名請見註解"
+        if unavailable:
+            captions += f"（{len(unavailable)} 張無法讀取）"
+        caption_height = wrapped_lines(captions, width, font_size) * (font_size + 4) + 5
+    set_excel_text(cell, captions)
+    if not files:
+        return caption_height
+    alignment = copy(cell.alignment)
+    alignment.vertical = "bottom"
+    cell.alignment = alignment
+    columns = min(2, len(files))
+    rows = ceil(len(files) / columns)
+    gap = 7
+    slot_width = (int(width * 7) - gap * (columns + 1)) // columns
+    slot_height = min(149, int((EXCEL_ROW_HEIGHT - caption_height) / .75 - gap * (rows + 1)) // rows)
+    for index, filename in enumerate(files):
+        image = ExcelImage(str(filename))
+        scale = min(slot_width / image.width, slot_height / image.height, 1)
+        col, row = index % columns, index // columns
+        image.anchor = OneCellAnchor(
+            _from=AnchorMarker(
+                col=cell.column - 1, row=cell.row - 1,
+                colOff=pixels_to_EMU(gap + col * (slot_width + gap)),
+                rowOff=pixels_to_EMU(gap + row * (slot_height + gap)),
+            ),
+            ext=XDRPositiveSize2D(
+                pixels_to_EMU(max(1, int(image.width * scale))),
+                pixels_to_EMU(max(1, int(image.height * scale))),
+            ),
+        )
+        sheet.add_image(image)
+    return caption_height + pixels_to_points(rows * slot_height + gap * (rows + 1))
+
+
+def write_report_table(sheet, reports, layout, monthly=False, *, prepared, overflow):
     columns = {cell.value: cell.column for cell in layout[1]}
     headers = list(columns)
     headers.extend(field for field in FIELDS if field not in columns)
@@ -2800,12 +2946,18 @@ def write_report_table(sheet, reports, layout, monthly=False):
         if reports:
             body = sheet.cell(2, header.column)
             export_style(body, layout.cell(2, sample_col or fallback_col))
+            if label in EXPORT_WRAPPED_FIELDS:
+                alignment = copy(body.alignment)
+                alignment.wrap_text = True
+                alignment.vertical = "top"
+                body.alignment = alignment
             if label in EXPORT_DATE_FIELDS:
                 body.number_format = "yyyy/mm/dd"
             # All body cells in a column reuse a style already registered in this workbook.
             body_columns.append((label, body._style, width, body.alignment.wrap_text, body.font.sz or 11))
 
     for row_number, (report, data) in enumerate(reports, 2):
+        styles, pictures = prepared[report["id"]]
         values = {
             **data, "系統編號": report["id"], "帳號": report["owner"],
             "報告狀態": report_state(report["state"]), "來源": report["source"],
@@ -2818,22 +2970,46 @@ def write_report_table(sheet, reports, layout, monthly=False):
             values[label] = calendar_date(raw) or raw
         height = sheet.sheet_format.defaultRowHeight
         for index, (label, style, width, wrap, font_size) in enumerate(body_columns, 1):
-            cell = sheet.cell(row_number, index, values.get(label, ""))
+            cell = sheet.cell(row_number, index)
             cell._style = style
-            if isinstance(cell.value, str):
-                cell.data_type = "s"
-                if wrap:
-                    height = max(height, wrapped_lines(cell.value, width, font_size) * (font_size + 4) + 4)
-        sheet.row_dimensions[row_number].height = min(409, height)
+            value = values.get(label, "")
+            if not isinstance(value, str):
+                cell.value = value
+                continue
+            text = report_newlines(value)
+            visible = excel_cell_text(text)
+            runs = styles.get(label, ())
+            set_excel_text(cell, visible, runs)
+            if label == "圖" and pictures:
+                height = max(height, write_excel_pictures(sheet, cell, pictures, width, font_size))
+            elif wrap:
+                required = wrapped_lines(text, width, font_size) * (font_size + 5) + 5
+                height = max(height, required)
+                if label in EXPORT_WRAPPED_FIELDS and (visible != text or required > EXCEL_ROW_HEIGHT):
+                    overflow.append((cell, report["id"], label, text, runs))
+        sheet.row_dimensions[row_number].height = min(EXCEL_ROW_HEIGHT, height)
     sheet.auto_filter.ref = sheet.dimensions
 
 
-def write_report_sheets(workbook, reports, summary=None, monthly=False):
+def excel_report_parts(data, image_cache, directory):
+    return report_rich_text(data), [
+        (item["name"], cache_excel_picture(item["file"], image_cache, directory))
+        for item in data.get("_attachments", []) if item["kind"] == "image"
+    ]
+
+
+def write_report_sheets(workbook, reports, directory, summary=None, monthly=False):
     template, profiles = export_layout()
     workbook.loaded_theme = template.loaded_theme
     default_layout = template["5"]
+    image_cache = {}
+    prepared = {
+        report["id"]: excel_report_parts(json.loads(report["data"]), image_cache, directory)
+        for report, _ in reports
+    }
+    overflow = []
     if summary is not None:
-        write_report_table(summary, reports, default_layout)
+        write_report_table(summary, reports, default_layout, prepared=prepared, overflow=overflow)
     personnel = {}
     for report, data in reports:
         personnel.setdefault(report["owner"], []).append((report, data))
@@ -2848,12 +3024,14 @@ def write_report_sheets(workbook, reports, summary=None, monthly=False):
         display = rows[0][0]["owner_display"] or owner
         title = re.sub(r"[\\/*?:\[\]]", "_", display)[:28].strip("'") or "使用者"
         sheet = workbook.create_sheet(title)
-        write_report_table(sheet, rows, layouts[owner] or default_layout, monthly)
+        write_report_table(sheet, rows, layouts[owner] or default_layout, monthly, prepared=prepared, overflow=overflow)
         sheets.append(sheet)
     if monthly and not sheets:
         sheet = workbook.create_sheet("無符合資料")
-        write_report_table(sheet, [], default_layout, monthly)
+        write_report_table(sheet, [], default_layout, monthly, prepared=prepared, overflow=overflow)
         return [sheet]
+    if detail := write_full_text_sheet(workbook, overflow):
+        sheets.append(detail)
     return sheets
 
 
@@ -2870,10 +3048,17 @@ def send_workbook(workbook, filename, report_sheets):
         for row in sheet.iter_rows(min_row=2):
             for cell in row:
                 cell.alignment = openpyxl.styles.Alignment(wrap_text=True, vertical="top")
-    result = io.BytesIO()
-    workbook.save(result)
-    result.seek(0)
-    return send_file(result, download_name=filename, as_attachment=True)
+    result = tempfile.TemporaryFile()
+    try:
+        workbook.save(result)
+        length = result.tell()
+        result.seek(0)
+        response = send_file(result, download_name=filename, as_attachment=True)
+        response.content_length = length
+        return response
+    except Exception:
+        result.close()
+        raise
 
 
 def backup_snapshot():
@@ -2906,7 +3091,7 @@ def backup_report_data(data, paths):
     return exported
 
 
-def write_personal_backup(archive, account, reports, history, stamp):
+def write_personal_backup(archive, account, reports, history, stamp, directory):
     owner = account["name"]
     manifest = {
         "format_version": 1,
@@ -2917,16 +3102,22 @@ def write_personal_backup(archive, account, reports, history, stamp):
     }
     excel_rows = []
     attachment_paths = {}
+    image_cache = {}
+    prepared = {}
     for report in reports:
         data = json.loads(report["data"])
         paths = {}
         for index, item in enumerate(data.get("_attachments", []), 1):
             safe_name = re.sub(r'[<>:"|?*]', "_", attachment_name(item["name"])).strip(". ") or "附件"
             path = f"附件/{report['id']}/{index}_{safe_name}"
-            archive.writestr(path, store.read_attachment(item["file"]), compress_type=ZIP_STORED)
+            content = store.read_attachment(item["file"])
+            archive.writestr(path, content, compress_type=ZIP_STORED)
+            if item["kind"] == "image":
+                cache_excel_picture(item["file"], image_cache, directory, content)
             paths[item["id"]] = path
         attachment_paths[report["id"]] = paths
         excel_rows.append((report, report_values(data)))
+        prepared[report["id"]] = excel_report_parts(data, image_cache, directory)
         entry = {key: report[key] for key in ("id", "owner", "state", "comment", "source", "updated")}
         entry["data"] = backup_report_data(data, paths)
         manifest["reports"].append(entry)
@@ -2941,10 +3132,12 @@ def write_personal_backup(archive, account, reports, history, stamp):
     sheet = workbook.active
     sheet.title = "個人工作報告"
     layout = profiles.get((account.get("export_profile") or owner).casefold(), template["5"])
-    write_report_table(sheet, excel_rows, layout)
-    excel = io.BytesIO()
+    overflow = []
+    write_report_table(sheet, excel_rows, layout, prepared=prepared, overflow=overflow)
+    write_full_text_sheet(workbook, overflow)
+    excel = Path(directory) / "工作報告.xlsx"
     workbook.save(excel)
-    archive.writestr("工作報告.xlsx", excel.getvalue(), compress_type=ZIP_STORED)
+    archive.write(excel, "工作報告.xlsx", compress_type=ZIP_STORED)
     archive.writestr("報告與歷程.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
@@ -2954,8 +3147,8 @@ def backup():
     stamp = datetime.datetime.now(TAIPEI)
     result = tempfile.TemporaryFile()
     try:
-        with ZipFile(result, "w", ZIP_DEFLATED) as archive:
-            write_personal_backup(archive, account, reports, history, stamp)
+        with tempfile.TemporaryDirectory(prefix="tdl-backup-excel-") as directory, ZipFile(result, "w", ZIP_DEFLATED) as archive:
+            write_personal_backup(archive, account, reports, history, stamp, directory)
         length = result.tell()
         result.seek(0)
         response = send_file(
@@ -2979,13 +3172,14 @@ def export():
     except ValueError as error:
         abort(400, str(error))
     reports = filter_reports(accessible_reports(), months)
-    workbook = openpyxl.Workbook()
-    summary = workbook.active
-    summary.title = "匯總"
-    sheets = write_report_sheets(workbook, reports, summary=summary)
-    if admin():
-        manager_sheets(workbook, reports)
-    return send_workbook(workbook, "RD_reports.xlsx", [summary, *sheets])
+    with tempfile.TemporaryDirectory(prefix="tdl-report-excel-") as directory:
+        workbook = openpyxl.Workbook()
+        summary = workbook.active
+        summary.title = "匯總"
+        sheets = write_report_sheets(workbook, reports, directory, summary=summary)
+        if admin():
+            manager_sheets(workbook, reports)
+        return send_workbook(workbook, "RD_reports.xlsx", [summary, *sheets])
 
 
 @app.get("/monthly-report")
@@ -2997,11 +3191,12 @@ def monthly_report():
     except ValueError as error:
         abort(400, str(error))
     reports = filter_reports(accessible_reports(), (start, end))
-    workbook = openpyxl.Workbook()
-    workbook.remove(workbook.active)
-    sheets = write_report_sheets(workbook, reports, monthly=True)
-    period = start if start == end else f"{start}_{end}"
-    return send_workbook(workbook, f"TDL_月報_{period}.xlsx", sheets)
+    with tempfile.TemporaryDirectory(prefix="tdl-report-excel-") as directory:
+        workbook = openpyxl.Workbook()
+        workbook.remove(workbook.active)
+        sheets = write_report_sheets(workbook, reports, directory, monthly=True)
+        period = start if start == end else f"{start}_{end}"
+        return send_workbook(workbook, f"TDL_月報_{period}.xlsx", sheets)
 
 
 @app.get("/monthly-kpi")
