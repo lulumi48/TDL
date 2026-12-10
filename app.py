@@ -1503,8 +1503,7 @@ def purge_selected_reports(conn, rows, owner):
         "SELECT data FROM history WHERE report IN (SELECT value FROM json_each(?))", (ids,),
     ))
     files = {
-        item["file"] for snapshot in snapshots for item in json.loads(snapshot).get("_attachments", [])
-        if re.fullmatch(r"[A-Za-z0-9_-]+", item.get("file", ""))
+        item.get("file", "") for snapshot in snapshots for item in json.loads(snapshot).get("_attachments", [])
     }
     conn.execute(SETTINGS_SCHEMA)
     conn.execute(
@@ -1515,17 +1514,25 @@ def purge_selected_reports(conn, rows, owner):
     )
     conn.execute("DELETE FROM history WHERE report IN (SELECT value FROM json_each(?))", (ids,))
     conn.execute("DELETE FROM reports WHERE id IN (SELECT value FROM json_each(?))", (ids,))
-    if files:
-        linked = {row["file"] for row in conn.execute(
-            """SELECT DISTINCT json_extract(attachment.value, '$.file') AS file
-               FROM (SELECT data FROM reports UNION ALL SELECT data FROM history) AS snapshots,
-                    json_each(snapshots.data, '$._attachments') AS attachment
-               WHERE json_extract(attachment.value, '$.file') IN (SELECT value FROM json_each(?))""",
-            (json.dumps(sorted(files)),),
-        )}
-        conn.execute(REPORT_ATTACHMENT_CLEANUP_SCHEMA)
-        conn.executemany("INSERT OR IGNORE INTO report_attachment_cleanup(file,owner) VALUES (?,?)",
-                         [(file, owner) for file in files - linked])
+    queue_report_attachment_cleanup(conn, owner, files)
+
+
+def queue_report_attachment_cleanup(conn, owner, files, *, removed_from=None):
+    files = {file for file in files if isinstance(file, str) and re.fullmatch(r"[A-Za-z0-9_-]+", file)}
+    if not files:
+        return
+    # Explicitly removed files keep their historical metadata without keeping their contents.
+    linked = {row["file"] for row in conn.execute(
+        """SELECT DISTINCT json_extract(attachment.value, '$.file') AS file
+           FROM (SELECT data FROM reports UNION ALL
+                 SELECT data FROM history WHERE ? IS NULL OR report<>?) AS snapshots,
+                json_each(snapshots.data, '$._attachments') AS attachment
+           WHERE json_extract(attachment.value, '$.file') IN (SELECT value FROM json_each(?))""",
+        (removed_from, removed_from, json.dumps(sorted(files))),
+    )}
+    conn.execute(REPORT_ATTACHMENT_CLEANUP_SCHEMA)
+    conn.executemany("INSERT OR IGNORE INTO report_attachment_cleanup(file,owner) VALUES (?,?)",
+                     [(file, owner) for file in files - linked])
 
 
 def finish_report_attachment_cleanup(owner):
@@ -1540,7 +1547,7 @@ def finish_report_attachment_cleanup(owner):
             try:
                 store.discard_attachment(file)
             except (OSError, StorageUnavailable):
-                app.logger.warning("Could not remove a purged report attachment.")
+                app.logger.warning("Could not clean up a removed report attachment.")
                 break
             finished.append(file)
         if finished:
@@ -1656,9 +1663,9 @@ def document_type(content, extension):
     return mime
 
 
-def pending_attachments(data):
+def pending_attachments(attachments):
     result = []
-    counts = Counter(item["kind"] for item in data.get("_attachments", []))
+    counts = Counter(item["kind"] for item in attachments)
     for field in ("attachments", "images"):
         for file in request.files.getlist(field):
             if not file.filename:
@@ -1711,7 +1718,7 @@ def record_report(connection, report_id, data, state, comment, owner, source):
     return report_id
 
 
-def apply_report_change(report_id, original, data, state, comment, owner, uploads):
+def apply_report_change(report_id, original, data, state, comment, owner, uploads, *, removed=()):
     new_attachments = []
     sqlite_updated = False
     try:
@@ -1735,6 +1742,10 @@ def apply_report_change(report_id, original, data, state, comment, owner, upload
             if new_attachments:
                 data.setdefault("_attachments", []).extend(new_attachments)
             report_id = record_report(connection, report_id, data, state, comment, owner, "網頁新增")
+            if removed:
+                queue_report_attachment_cleanup(
+                    connection, owner, (item["file"] for item in removed), removed_from=report_id,
+                )
             sqlite_updated = True
     except Exception as error:
         # A Drive timeout after the SQLite write can mean Drive already saved the references.
@@ -1745,6 +1756,8 @@ def apply_report_change(report_id, original, data, state, comment, owner, upload
                 except Exception:
                     app.logger.warning("Could not clean up an attachment from an unsuccessful report upload.")
         raise
+    if removed:
+        finish_report_attachment_cleanup(owner)
     return report_id
 
 
@@ -1805,10 +1818,17 @@ EDIT_TEMPLATE = """
 .drop-zone input {margin-top:.55rem; background:white}
 .upload-status {min-height:1.25em; margin:.45rem 0 0; color:#405974}
 .report-images {display:flex; flex-wrap:wrap; gap: .75rem; padding:0; list-style:none}
-.report-images a {display:grid; gap:.35rem; width:min(160px, 100%); overflow-wrap:anywhere}
+.report-images li {width:min(160px, 100%)}
+.report-images a {display:grid; gap:.35rem; overflow-wrap:anywhere}
 .report-images img {width:100%; height:104px; object-fit:contain; border-radius:.4rem; background:#eef3f8}
-.report-files {display:grid; gap:.4rem; padding:0; list-style:none}
+.report-files, .pending-attachments {display:grid; gap:.4rem; padding:0; list-style:none}
+.report-files li, .pending-attachments li {display:flex; align-items:center; flex-wrap:wrap; gap:.5rem; overflow-wrap:anywhere}
 .report-files a {display:inline-block; max-width:100%; padding:.45rem .7rem; border:1px solid #dce5ed; border-radius:5px; overflow-wrap:anywhere}
+.attachment-removal {display:inline-flex; align-items:center; gap:.4rem; margin:.35rem 0; cursor:pointer}
+.attachment-removal input {width:auto; accent-color:#a12936}
+.attachment-removal:has(input:checked) {color:#a12936}
+.pending-attachments button, #clear-pending-attachments {padding:.35rem .6rem; color:#a12936; background:white; border:1px solid #e1aab1}
+.pending-attachments[hidden] {display:none}
 .rich-field {grid-column:1/-1}
 .rich-toolbar {display:flex; flex-wrap:wrap; align-items:center; gap:.3rem; padding:.42rem; border:1px solid #cbd5e1; border-radius:5px 5px 0 0; background:#f6f9fc}
 .rich-toolbar[hidden] {display:none}
@@ -1841,6 +1861,15 @@ EDIT_TEMPLATE = """
     {{- d.get(field, '') -}}
   {%- endfor -%}
 {%- endmacro %}
+{% macro attachment_removal(item) %}
+  {% if editable %}
+    <label class="attachment-removal">
+      <input type="checkbox" name="remove_attachments" value="{{item.id}}" data-attachment-kind="{{item.kind}}"
+        aria-label="移除 {{item.name}}" {% if item.id in removal_ids %}checked{% endif %}>
+      儲存後移除
+    </label>
+  {% endif %}
+{% endmacro %}
 <section>
   <h2>工作報告 {{i or '新增'}}</h2>
   <p>{{current_state}}　{{r.source if r else ''}}</p>
@@ -1919,19 +1948,20 @@ EDIT_TEMPLATE = """
           <ul class="report-images">
           {% for item in images %}
             <li><a href="{{url_for('report_attachment', report_id=i, attachment_id=item.id)}}">
-            <img loading="lazy" src="{{url_for('report_attachment', report_id=i, attachment_id=item.id)}}" alt=""><span>{{item.name}}</span></a></li>
+            <img loading="lazy" src="{{url_for('report_attachment', report_id=i, attachment_id=item.id)}}" alt=""><span>{{item.name}}</span></a>
+            {{attachment_removal(item)}}</li>
           {% endfor %}
           </ul>
         {% endif %}
         {% if documents %}
           <ul class="report-files" aria-label="附件檔案">
             {% for item in documents %}
-              <li><a href="{{url_for('report_attachment', report_id=i, attachment_id=item.id)}}">{{item.name}}</a></li>
+              <li><a href="{{url_for('report_attachment', report_id=i, attachment_id=item.id)}}">{{item.name}}</a>{{attachment_removal(item)}}</li>
             {% endfor %}
           </ul>
         {% endif %}
-        {% if editable and (remaining.image or remaining.file) %}
-          <label class="drop-zone" data-image-remaining="{{remaining.image}}" data-file-remaining="{{remaining.file}}"
+        {% if editable %}
+          <label class="drop-zone" data-image-remaining="{{slots.image}}" data-file-remaining="{{slots.file}}"
                  data-image-size="{{attachment_limits.image[1]}}" data-file-size="{{attachment_limits.file[1]}}"
                  data-image-extensions="{{image_extensions|join(',')}}" data-file-extensions="{{document_extensions|join(',')}}"
                  data-upload-limit="{{upload_limit}}">
@@ -1939,12 +1969,15 @@ EDIT_TEMPLATE = """
             <input name="attachments" type="file" aria-describedby="attachments-help attachments-status" accept="{{accepted_attachments|join(',')}}" multiple>
             <small id="attachments-help">
               JPG、PNG、WebP、GIF，每張最多 {{attachment_limits.image[1] // mib}} MB。PDF、Word、Excel、PowerPoint，每個檔案最多 {{attachment_limits.file[1] // mib}} MB。<br>
-              這份報告還可新增 {{remaining.image}} 張圖片及 {{remaining.file}} 個檔案。按「儲存草稿」或「提交報告」即可上傳。
+              這份報告可新增 <span data-remaining-images>{{remaining.image}}</span> 張圖片及 <span data-remaining-files>{{remaining.file}}</span> 個檔案。
+              按「儲存草稿」或「提交報告」即可套用上傳與移除。
             </small>
           </label>
           <p id="attachments-status" class="upload-status" aria-live="polite"></p>
-        {% elif editable %}
-          <p class="muted">這份報告的圖片與檔案已達上限。</p>
+          <ul id="pending-attachments" class="pending-attachments" aria-label="待上傳附件" hidden></ul>
+          <button type="button" id="clear-pending-attachments" hidden>清除待上傳</button>
+        {% elif r and r.owner == session.user and (images or documents) %}
+          <p class="muted">如需補傳或移除附件，請先轉回草稿。</p>
         {% endif %}
       </div>
     </div>
@@ -2105,11 +2138,25 @@ for (const field of document.querySelectorAll("[data-rich-field]")) {
 
 for (const zone of document.querySelectorAll(".drop-zone")) {
   const input = zone.querySelector("input");
+  const form = input.form;
   const status = document.getElementById("attachments-status");
+  const pending = document.getElementById("pending-attachments");
+  const clear = document.getElementById("clear-pending-attachments");
+  const removal = [...form.querySelectorAll("input[data-attachment-kind]")];
   const imageExtensions = new Set(zone.dataset.imageExtensions.split(","));
   const fileExtensions = new Set(zone.dataset.fileExtensions.split(","));
-  let selected = [];
+  const remainingImages = zone.querySelector("[data-remaining-images]");
+  const remainingFiles = zone.querySelector("[data-remaining-files]");
+  let selected = Array.from(input.files);
+
+  function remainingSlots() {
+    const remaining = {image:Number(zone.dataset.imageRemaining), file:Number(zone.dataset.fileRemaining)};
+    for (const item of removal) if (item.checked) remaining[item.dataset.attachmentKind] += 1;
+    return {image:Math.max(0, remaining.image), file:Math.max(0, remaining.file)};
+  }
+
   function attachmentError(files) {
+    const remaining = remainingSlots();
     let imageCount = 0;
     let fileCount = 0;
     let totalSize = 0;
@@ -2123,10 +2170,54 @@ for (const zone of document.querySelectorAll(".drop-zone")) {
       else fileCount += 1;
       totalSize += file.size;
     }
-    if (imageCount > Number(zone.dataset.imageRemaining)) return "已超過這份報告可新增的圖片張數。";
-    if (fileCount > Number(zone.dataset.fileRemaining)) return "已超過這份報告可新增的檔案數量。";
+    if (imageCount > remaining.image) return "已超過可新增的圖片張數。可移除待上傳的圖片或勾選要替換的附件。";
+    if (fileCount > remaining.file) return "已超過可新增的檔案數量。可移除待上傳的檔案或勾選要替換的附件。";
     if (totalSize >= Number(zone.dataset.uploadLimit)) return "一次上傳須低於 50 MB，請分次儲存。";
     return "";
+  }
+  function updateCapacity() {
+    const remaining = remainingSlots();
+    remainingImages.textContent = remaining.image;
+    remainingFiles.textContent = remaining.file;
+    input.accept = [
+      ...(remaining.image ? imageExtensions : []),
+      ...(remaining.file ? fileExtensions : []),
+    ].join(",");
+    input.disabled = !remaining.image && !remaining.file && !selected.length;
+    status.textContent = attachmentError(selected) || (selected.length ? `待上傳 ${selected.length} 個附件。` : "");
+  }
+  for (const item of removal) item.addEventListener("change", updateCapacity);
+
+  if (typeof DataTransfer !== "function") {
+    input.addEventListener("change", () => { selected = Array.from(input.files); updateCapacity(); });
+    updateCapacity();
+    continue;
+  }
+
+  function renderPending(error = "") {
+    const transfer = new DataTransfer();
+    for (const file of selected) transfer.items.add(file);
+    input.files = transfer.files;
+    pending.replaceChildren();
+    for (const [index, file] of selected.entries()) {
+      const item = document.createElement("li");
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "移除";
+      remove.setAttribute("aria-label", `移除待上傳附件 ${file.name}`);
+      remove.addEventListener("click", () => {
+        selected.splice(index, 1);
+        renderPending();
+        const nextControl = pending.children[Math.min(index, selected.length - 1)]?.lastElementChild;
+        (nextControl || input).focus();
+      });
+      item.append(document.createTextNode(file.name), remove);
+      pending.append(item);
+    }
+    pending.hidden = !selected.length;
+    clear.hidden = !selected.length;
+    updateCapacity();
+    if (error) status.textContent = [error, status.textContent].filter(Boolean).join(" ");
   }
   function select(files) {
     const next = [...selected];
@@ -2135,21 +2226,18 @@ for (const zone of document.querySelectorAll(".drop-zone")) {
     }
     const error = attachmentError(next);
     if (!error) selected = next;
-    const transfer = new DataTransfer();
-    for (const file of selected) transfer.items.add(file);
-    input.files = transfer.files;
-    const text = selected.length ? "待上傳：" + selected.map(file => file.name).join("、") : "";
-    status.replaceChildren(document.createTextNode([error, text].filter(Boolean).join(" ")));
-    if (selected.length) {
-      const clear = document.createElement("button");
-      clear.type = "button";
-      clear.textContent = "清除待上傳";
-      clear.style.marginLeft = ".5rem";
-      clear.addEventListener("click", () => { selected = []; select([]); });
-      status.append(clear);
-    }
+    renderPending(error);
   }
+  clear.addEventListener("click", () => { selected = []; renderPending(); input.focus(); });
   input.addEventListener("change", () => select([...input.files]));
+  form.addEventListener("submit", event => {
+    if (!["save", "submit"].includes(event.submitter?.value)) return;
+    if (attachmentError(selected)) {
+      event.preventDefault();
+      updateCapacity();
+      input.focus();
+    }
+  });
   zone.addEventListener("dragover", event => { event.preventDefault(); zone.dataset.dragging = "true"; });
   zone.addEventListener("dragleave", event => { if (!(event.relatedTarget instanceof Node) || !zone.contains(event.relatedTarget)) delete zone.dataset.dragging; });
   zone.addEventListener("drop", event => {
@@ -2157,6 +2245,7 @@ for (const zone of document.querySelectorAll(".drop-zone")) {
     delete zone.dataset.dragging;
     select([...event.dataTransfer.files]);
   });
+  renderPending();
 }
 </script>
 {% endif %}
@@ -2438,6 +2527,7 @@ def edit(i):
     notice = ""
     excel_choices = []
     excel_token = ""
+    removal_ids = set()
     if request.method == "POST":
         action = request.form.get("action")
         if not i and action == "import_excel":
@@ -2446,7 +2536,9 @@ def edit(i):
         comment = report["comment"] if report else ""
         owner = report["owner"] if report else session["user"]
         uploads = []
+        removed = []
         if action in ("save", "submit", "import_excel", "apply_excel") and editable:
+            removal_ids = set(request.form.getlist("remove_attachments"))
             if OPENING_DATE not in request.form and "日期" in request.form:
                 data[OPENING_DATE] = request.form["日期"]
             update_report_fields(data, request.form)
@@ -2484,7 +2576,17 @@ def edit(i):
                     data["_follow_up_reminder_disabled"] = True
             try:
                 validate_report_fields(data, original_options)
-                uploads = pending_attachments(data)
+                attachments = data.get("_attachments", [])
+                if not removal_ids.issubset(item["id"] for item in attachments):
+                    raise ReportInputError("要移除的附件不在這份報告中，請重新載入後再試。")
+                retained = [item for item in attachments if item["id"] not in removal_ids]
+                uploads = pending_attachments(retained)
+                if removal_ids:
+                    removed = [item for item in attachments if item["id"] in removal_ids]
+                    if retained:
+                        data["_attachments"] = retained
+                    else:
+                        data.pop("_attachments", None)
             except ReportInputError as problem:
                 error = str(problem)
             state = "完成" if action == "submit" else "草稿"
@@ -2493,8 +2595,10 @@ def edit(i):
         else:
             abort(403)
         if not error and action not in ("import_excel", "apply_excel"):
-            report_id = apply_report_change(i, report, data, state, comment, owner, uploads)
+            report_id = apply_report_change(i, report, data, state, comment, owner, uploads, removed=removed)
             if action in ("save", "submit"):
+                if removed:
+                    flash(f"已移除 {len(removed)} 個附件。")
                 due = calendar_date(data.get(FOLLOW_UP_DATE))
                 if follow_up_prompt_enabled(data) and (not due or due == previous_due):
                     return redirect(url_for("edit", i=report_id, follow_up="ask"), code=303)
@@ -2509,7 +2613,9 @@ def edit(i):
     ]
     attachments = data.get("_attachments", [])
     attachment_counts = Counter(item["kind"] for item in attachments)
-    remaining = {kind: max(0, limit - attachment_counts[kind]) for kind, (limit, _) in ATTACHMENT_LIMITS.items()}
+    removal_counts = Counter(item["kind"] for item in attachments if item["id"] in removal_ids)
+    slots = {kind: limit - attachment_counts[kind] for kind, (limit, _) in ATTACHMENT_LIMITS.items()}
+    remaining = {kind: max(0, slots[kind] + removal_counts[kind]) for kind in slots}
     image_extensions = sorted(IMAGE_EXTENSIONS)
     document_extensions = list(DOCUMENT_TYPES)
     follow_up_step = request.args.get("follow_up") if request.method == "GET" else None
@@ -2524,9 +2630,10 @@ def edit(i):
         error=error, mib=MIB,
         images=[item for item in attachments if item["kind"] == "image"],
         documents=[item for item in attachments if item["kind"] == "file"],
-        remaining=remaining, attachment_limits=ATTACHMENT_LIMITS, upload_limit=REPORT_UPLOAD_LIMIT,
+        removal_ids=removal_ids, slots=slots, remaining=remaining,
+        attachment_limits=ATTACHMENT_LIMITS, upload_limit=REPORT_UPLOAD_LIMIT,
         image_extensions=image_extensions, document_extensions=document_extensions,
-        accepted_attachments=(image_extensions if remaining["image"] else []) + (document_extensions if remaining["file"] else []),
+        accepted_attachments=image_extensions + document_extensions,
         notice=notice, excel_choices=excel_choices, excel_token=excel_token, excel_limit=MAX_FILE_BYTES // MIB,
         follow_up_step=follow_up_step, current_follow_up=calendar_date(data.get(FOLLOW_UP_DATE)),
         messages=get_flashed_messages(),
