@@ -78,7 +78,17 @@ TAIPEI = ZoneInfo("Asia/Taipei")
 EDIT_FIELDS = [field for field in FIELDS if field != "圖"]
 EXCEL_FIELDS = [field for field in EDIT_FIELDS if field != "負責人員"]
 RICH_FIELDS = ("專案內容", "進度說明")
-SALES = tuple(dict.fromkeys(name.strip() for name in os.environ.get("TDL_SALES", "").split(",") if name.strip()))
+
+
+def normalize_sales_name(name):
+    if isinstance(name, str) and unicodedata.normalize("NFKC", name).strip().casefold() in ("eddie", "edison"):
+        return "Edison"
+    return name
+
+
+SALES = tuple(dict.fromkeys(
+    normalize_sales_name(name.strip()) for name in os.environ.get("TDL_SALES", "").split(",") if name.strip()
+))
 if PRODUCTION and not SALES:
     raise RuntimeError("Set TDL_SALES to the comma-separated sales roster.")
 DROPDOWNS = {
@@ -569,6 +579,7 @@ def password():
 def report_values(data):
     values = {key: data.get(key, "") for key in FIELDS}
     values[OPENING_DATE] = data.get(OPENING_DATE, data.get("日期", ""))
+    values["業務"] = normalize_sales_name(values["業務"])
     attachments = data.get("_attachments", [])
     pictures = [item["name"] for item in attachments if item["kind"] == "image"]
     values["圖"] = "\n".join(filter(None, [values["圖"], *pictures]))
@@ -620,6 +631,8 @@ def set_report_rich_text(data, fields):
 
 def update_report_fields(data, form):
     data.update({key: form[key] for key in EXCEL_FIELDS if key in form})
+    if "業務" in data:
+        data["業務"] = normalize_sales_name(data["業務"])
     for field in RICH_FIELDS:
         if field in form:
             data[field] = report_newlines(data[field])
@@ -2329,6 +2342,8 @@ EXCEL_OPTION_ALIASES = {
 
 
 def excel_option(field, supplied):
+    if field == "業務":
+        supplied = normalize_sales_name(supplied)
     key = label_key(supplied)
     match = next((option for option in DROPDOWNS[field] if label_key(option) == key), None)
     if not match:
@@ -2557,6 +2572,8 @@ def edit(i):
     current_state = report_state(report["state"]) if report else "草稿"
     editable = not report or (current_state == "草稿" and report["owner"] == session["user"])
     migrate_opening_date(data)
+    if "業務" in data:
+        data["業務"] = normalize_sales_name(data["業務"])
     previous_due = calendar_date(data.get(FOLLOW_UP_DATE))
     original_options = {field: data.get(field, "") for field in DROPDOWNS}
     error = ""
