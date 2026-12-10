@@ -1968,6 +1968,7 @@ EDIT_TEMPLATE = """
             將圖片或檔案拖到這裡，或點選檔案
             <input name="attachments" type="file" aria-describedby="attachments-help attachments-status" accept="{{accepted_attachments|join(',')}}" multiple>
             <small id="attachments-help">
+              也可在這個頁面按 Ctrl+V 或 ⌘V 貼上圖片或截圖。<br>
               JPG、PNG、WebP、GIF，每張最多 {{attachment_limits.image[1] // mib}} MB。PDF、Word、Excel、PowerPoint，每個檔案最多 {{attachment_limits.file[1] // mib}} MB。<br>
               這份報告可新增 <span data-remaining-images>{{remaining.image}}</span> 張圖片及 <span data-remaining-files>{{remaining.file}}</span> 個檔案。
               按「儲存草稿」或「提交報告」即可套用上傳與移除。
@@ -2148,6 +2149,11 @@ for (const zone of document.querySelectorAll(".drop-zone")) {
   const remainingImages = zone.querySelector("[data-remaining-images]");
   const remainingFiles = zone.querySelector("[data-remaining-files]");
   let selected = Array.from(input.files);
+  let pastedImageCount = 0;
+
+  function attachmentExtension(file) {
+    return file.name.trim().toLowerCase().match(/\.[^.]+$/)?.[0];
+  }
 
   function remainingSlots() {
     const remaining = {image:Number(zone.dataset.imageRemaining), file:Number(zone.dataset.fileRemaining)};
@@ -2161,7 +2167,7 @@ for (const zone of document.querySelectorAll(".drop-zone")) {
     let fileCount = 0;
     let totalSize = 0;
     for (const file of files) {
-      const extension = file.name.trim().toLowerCase().match(/\.[^.]+$/)?.[0];
+      const extension = attachmentExtension(file);
       const image = imageExtensions.has(extension);
       if (!image && !fileExtensions.has(extension)) return "有檔案的格式不支援。";
       const maxSize = Number(image ? zone.dataset.imageSize : zone.dataset.fileSize);
@@ -2219,15 +2225,45 @@ for (const zone of document.querySelectorAll(".drop-zone")) {
     updateCapacity();
     if (error) status.textContent = [error, status.textContent].filter(Boolean).join(" ");
   }
-  function select(files) {
+  function select(files, warning = "") {
     const next = [...selected];
     for (const file of files) {
       if (!next.some(item => item.name === file.name && item.size === file.size && item.lastModified === file.lastModified)) next.push(file);
     }
     const error = attachmentError(next);
     if (!error) selected = next;
-    renderPending(error);
+    renderPending([warning, error].filter(Boolean).join(" "));
   }
+
+  document.addEventListener("paste", event => {
+    const clipboard = event.clipboardData;
+    const target = event.target;
+    if (!clipboard || document.querySelector("dialog[open]")) return;
+    const textField = target instanceof Element
+      && (target.isContentEditable || target.closest("textarea, input:not([type=file])"));
+    if (textField && clipboard.getData("text/plain")) return;
+
+    const isImage = file => file && (file.type.startsWith("image/") || imageExtensions.has(attachmentExtension(file)));
+    let images = Array.from(clipboard.files || []).filter(isImage);
+    if (!images.length) {
+      images = Array.from(clipboard.items || [], item => item.kind === "file" ? item.getAsFile() : null).filter(isImage);
+    }
+    if (!images.length) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    const files = [];
+    for (const image of images) {
+      const mimeExtension = "." + image.type.split("/")[1];
+      const extension = imageExtensions.has(mimeExtension) ? mimeExtension : attachmentExtension(image);
+      if (imageExtensions.has(extension)) {
+        files.push(new File([image], `貼上圖片-${++pastedImageCount}${extension}`, {type:image.type}));
+      }
+    }
+    const warning = files.length === images.length ? "" : "有剪貼簿圖片的格式不支援，請使用 JPG、PNG、WebP 或 GIF。";
+    select(files, warning);
+  }, true);
+
   clear.addEventListener("click", () => { selected = []; renderPending(); input.focus(); });
   input.addEventListener("change", () => select([...input.files]));
   form.addEventListener("submit", event => {
