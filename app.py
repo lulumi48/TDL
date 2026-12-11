@@ -25,8 +25,7 @@ from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.cell.text import InlineFont
 from openpyxl.comments import Comment
 from openpyxl.drawing.image import Image as ExcelImage
-from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
-from openpyxl.drawing.xdr import XDRPositiveSize2D
+from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
 from openpyxl.utils.units import pixels_to_EMU, pixels_to_points
 from openpyxl.worksheet.hyperlink import Hyperlink
 from flask import (
@@ -2903,25 +2902,37 @@ def write_excel_pictures(sheet, cell, pictures, width, font_size):
         image = ExcelImage(str(filename))
         scale = min(slot_width / image.width, slot_height / image.height, 1)
         col, row = index % columns, index // columns
-        image.anchor = OneCellAnchor(
+        left = gap + col * (slot_width + gap)
+        top = gap + row * (slot_height + gap)
+        right = left + max(1, int(image.width * scale))
+        bottom = top + max(1, int(image.height * scale))
+        image.anchor = TwoCellAnchor(
+            editAs="twoCell",
             _from=AnchorMarker(
                 col=cell.column - 1, row=cell.row - 1,
-                colOff=pixels_to_EMU(gap + col * (slot_width + gap)),
-                rowOff=pixels_to_EMU(gap + row * (slot_height + gap)),
+                colOff=pixels_to_EMU(left), rowOff=pixels_to_EMU(top),
             ),
-            ext=XDRPositiveSize2D(
-                pixels_to_EMU(max(1, int(image.width * scale))),
-                pixels_to_EMU(max(1, int(image.height * scale))),
+            to=AnchorMarker(
+                col=cell.column - 1, row=cell.row - 1,
+                colOff=pixels_to_EMU(right), rowOff=pixels_to_EMU(bottom),
             ),
         )
         sheet.add_image(image)
     return caption_height + pixels_to_points(rows * slot_height + gap * (rows + 1))
 
 
-def write_report_table(sheet, reports, layout, monthly=False, *, prepared, overflow):
+def write_report_table(sheet, reports, layout, monthly=False, *, prepared, overflow, admin_summary=False):
     columns = {cell.value: cell.column for cell in layout[1]}
     headers = list(columns)
     headers.extend(field for field in FIELDS if field not in columns)
+    if admin_summary:
+        headers.remove("圖")
+        headers.insert(headers.index("客戶名稱") + 1, "圖")
+        with_pictures = {
+            report_id for report_id, (_, pictures) in prepared.items()
+            if any(filename for _, filename in pictures)
+        }
+        reports = sorted(reports, key=lambda entry: entry[0]["id"] not in with_pictures)
     headers.extend(("系統編號", "帳號", "報告狀態", "來源", "系統更新時間"))
     if monthly:
         headers.append("報告月份")
@@ -2998,7 +3009,7 @@ def excel_report_parts(data, image_cache, directory):
     ]
 
 
-def write_report_sheets(workbook, reports, directory, summary=None, monthly=False):
+def write_report_sheets(workbook, reports, directory, summary=None, monthly=False, *, admin_summary=False):
     template, profiles = export_layout()
     workbook.loaded_theme = template.loaded_theme
     default_layout = template["5"]
@@ -3009,7 +3020,9 @@ def write_report_sheets(workbook, reports, directory, summary=None, monthly=Fals
     }
     overflow = []
     if summary is not None:
-        write_report_table(summary, reports, default_layout, prepared=prepared, overflow=overflow)
+        write_report_table(
+            summary, reports, default_layout, prepared=prepared, overflow=overflow, admin_summary=admin_summary,
+        )
     personnel = {}
     for report, data in reports:
         personnel.setdefault(report["owner"], []).append((report, data))
@@ -3167,8 +3180,9 @@ def backup():
 
 @app.get("/export")
 def export():
+    manager = admin()
     try:
-        months = month_range() if admin() else ("", "")
+        months = month_range() if manager else ("", "")
     except ValueError as error:
         abort(400, str(error))
     reports = filter_reports(accessible_reports(), months)
@@ -3176,8 +3190,8 @@ def export():
         workbook = openpyxl.Workbook()
         summary = workbook.active
         summary.title = "匯總"
-        sheets = write_report_sheets(workbook, reports, directory, summary=summary)
-        if admin():
+        sheets = write_report_sheets(workbook, reports, directory, summary=summary, admin_summary=manager)
+        if manager:
             manager_sheets(workbook, reports)
         return send_workbook(workbook, "RD_reports.xlsx", [summary, *sheets])
 
