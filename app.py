@@ -108,7 +108,7 @@ DROPDOWNS = {
 }
 MIB = 1024 ** 2
 REPORT_UPLOAD_LIMIT = 50 * MIB
-ATTACHMENT_LIMITS = {"image": (5, 8 * MIB), "file": (5, 20 * MIB)}
+ATTACHMENT_LIMITS = {"image": (10, 8 * MIB), "file": (10, 20 * MIB)}
 IMAGE_TYPES = {
     "JPEG": ("image/jpeg", ".jpg"), "PNG": ("image/png", ".png"),
     "WEBP": ("image/webp", ".webp"), "GIF": ("image/gif", ".gif"),
