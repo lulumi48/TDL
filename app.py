@@ -42,8 +42,6 @@ from excel_import import (
     CUSTOMER_TYPE_OPTIONS, MAX_FILE_BYTES, ExcelImportError, customer_type_matches, label_key, parse_excel,
 )
 from kpi_report import KpiTemplateError, WorkEntry, write_kpi_presentation
-from market_project import parse_market_project
-from market_signals import current_market_signals
 
 ROOT = Path(__file__).resolve().parent
 PRODUCTION = os.environ.get("TDL_PRODUCTION") == "1"
@@ -1168,7 +1166,7 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
     {% if admin %}
       <button type="submit" formaction="{{url_for('monthly_report')}}">產生月報（Excel）</button>
       <button type="submit" formaction="{{url_for('monthly_kpi')}}">產生 KPI 月報（PPT）</button>
-      <p class="muted">KPI 月報依所選月份統計所有人員，並對照最新可取得的公開市場指標。</p>
+      <p class="muted">KPI 月報依所選月份統計所有人員的工作報告及六大市場專案件數。</p>
     {% endif %}
   </form>
 </section>
@@ -3247,10 +3245,7 @@ def monthly_kpi():
     result = io.BytesIO()
     try:
         template = kpi_template()
-        write_kpi_presentation(
-            result, ordered, start, end, cutoff, template, current_market_signals(today), today,
-            market_project=kpi_market_project(today),
-        )
+        write_kpi_presentation(result, ordered, start, end, cutoff, template)
     except KpiTemplateError as error:
         return page(
             '<section><p role="alert">{{error}}</p><a href="{{url_for(\'home\')}}">返回總覽</a></section>',
@@ -3262,21 +3257,6 @@ def monthly_kpi():
         result, download_name=f"TDL_KPI月報_{period}.pptx", as_attachment=True,
         mimetype="application/vnd.openxmlformats-officedocument.presentationml.presentation",
     )
-
-
-def kpi_market_project(today):
-    try:
-        if PRODUCTION:
-            file_id = store.market_snapshot_id()
-            if file_id is None:
-                return None
-            content = store.read_attachment(file_id)
-        else:
-            content = (ROOT / "data" / "market_project.json").read_bytes()
-        return parse_market_project(content, today)
-    except (OSError, StorageUnavailable, ValueError) as error:
-        app.logger.warning("Market project snapshot unavailable (%s)", type(error).__name__)
-        return None
 
 
 @cache

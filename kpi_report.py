@@ -63,14 +63,6 @@ APPLICATION_TERMS = (
 APPLICATION_PATTERNS = tuple((label, re.compile(pattern)) for label, pattern in APPLICATION_TERMS)
 POWER_TERMS = re.compile(r"電源|电源|供電|供电|功率轉換|\b(?:psu|ups|bbu|hvdc|ac[ -/]*dc|dc[ -/]*dc)\b")
 ADOPTION_STAGES = {"已導入", "已量產", "入bom"}
-APPLICATION_ACTIONS = {
-    AI_SERVER: "確認 AI 機櫃功耗、磁性元件密度及驗證時程。",
-    POWER: "核對效率、溫升及 HVDC 或高頻供電規格。",
-    RENEWABLE: "核對儲能及逆變器的功率、壽命與認證。",
-    AUTO: "核對車規可靠度、送樣與平台認證時程。",
-    OPTICAL: "確認 800G／1.6T 平台的尺寸、功耗與送樣時程。",
-    CONSUMER: "核對拉貨、成本目標及新品導入時程。",
-}
 EQUIPMENT_TERMS = re.compile(
     r"儀器|仪器|設備|设备|機台|机台|實驗桌|实验桌|測試機|测试机|量測機|量测机|"
     r"測試儀|测试仪|分析儀|分析仪|示波器|可程式電源|可编程电源|溫控器|温控器|"
@@ -833,59 +825,7 @@ def add_application_analysis(deck, sample, period, projects, groups):
         slide.notes_slide.notes_text_frame.text = "\n\n".join(notes)
 
 
-def market_follow_up(signal, group):
-    if signal.declined and group:
-        return "核對客戶拉貨、庫存與送樣時程是否有變。"
-    return APPLICATION_ACTIONS[signal.application]
-
-
-def add_market_analysis(deck, sample, period, as_of, market, applications, market_project):
-    slide = person_slide(deck, sample, "部門研發 KPI 月報", period, "市場需求對照")
-    if not market:
-        text_box(slide, 0.92, 2.0, 11.77, 0.56, "目前無可用的公開市場指標。", 18, MUTED)
-        return
-    by_application = dict(applications)
-    rows = [("產業方向", "產業資料與來源", "本期專案", "建議核對事項")]
-    notes = []
-    for signal in market:
-        group = by_application.get(signal.application, [])
-        date_label = signal.source_date.strftime("%Y-%m" if signal.publisher == "Ember" else "%Y-%m-%d")
-        freshness = "（備用）" if signal.fallback else ""
-        citation = f"{signal.publisher}　{date_label}{freshness}"
-        rows.append((
-            signal.application, f"{signal.evidence}\n{citation}",
-            f"{len(group)} 件\n逾期 {overdue(group)} 件", market_follow_up(signal, group),
-        ))
-        notes.append(
-            f"{signal.application}\n{signal.evidence}\n{citation}\n{signal.url}"
-        )
-    table = data_table(
-        slide, 0.92, 1.65, (1.67, 4.90, 1.42, 3.78), [0.40] + [0.73] * len(market), rows, 13.5,
-    )
-    for index, signal in enumerate(market, 1):
-        citation = table.cell(index, 1).text_frame.paragraphs[-1].runs[0]
-        citation.hyperlink.address = signal.url
-    department_footnote(
-        slide, f"產業資料整理日 {as_of:%Y/%m/%d}。各列標示發布日或資料月份，實績、預測與技術動向的口徑各異。", y=6.75,
-    )
-    slide.notes_slide.notes_text_frame.text = "\n\n".join([
-        "內部案件按所選月份及每案主要應用統計。一般伺服器與一般網通按各自應用統計。",
-        "匯出時會定期重新讀取 Dell、Ember 與 IDC。其他方向列出已核對的產業報告及日期。備用資料採最近一次可用資料或已核對的公開資料。",
-        "Dell 訂單為單一廠商實績。IEA 為再生能源裝置容量預測。光模塊為可插拔產品的營收預測。智慧手機為消費性電子的一個子市場。",
-        *notes,
-        "AI 伺服器補充展望。TrendForce 於 2026-12-01 下修 2027 年出貨成長展望，並指出供電及管制可能影響後續建置時程。\n"
-        "https://www.trendforce.com.tw/research/download/RP261201HE",
-        (f"市場分析專案最近查核日 {market_project.checked_on:%Y/%m/%d}。\n"
-         f"{market_project.overview_url}" if market_project else "本次未能讀取市場分析專案的同步資料。"),
-    ])
-
-
-def market_link(slide, x, y, width, label, url):
-    link = text_box(slide, x, y, width, 0.25, label, 11, MUTED)
-    link.text_frame.paragraphs[0].runs[0].hyperlink.address = url
-
-
-def add_market_project(deck, sample, period, project, applications, as_of):
+def add_market_project(deck, sample, period, applications):
     slide = person_slide(deck, sample, "部門研發 KPI 月報", period, "六大市場專案件數")
     classified = dict(applications)
     groups = [(name, classified.get(POWER if name == "電源轉換" else name, [])) for name in SECTORS]
@@ -897,14 +837,9 @@ def add_market_project(deck, sample, period, project, applications, as_of):
                      rows, (1, 2, 3, 4, 5), y=2.18)
     text_box(slide, 0.92, 1.66, 11.77, 0.34, f"六大市場合計 {total} 件", 19, INK, True)
     department_footnote(slide, "市場分類依案名、應用及內容辨識。其餘應用專案請見客戶應用分類。", y=6.45)
-    if project is None:
-        department_footnote(slide, "市場分析專案同步資料暫時無法讀取。市場需求對照仍提供公開產業資料。", y=6.77)
-        return
-    freshness = "（最近一次同步，已超過兩週）" if (as_of - project.checked_on).days > 14 else ""
-    market_link(slide, 0.92, 6.77, 11.77, f"市場分析專案　查核日 {project.checked_on:%Y/%m/%d}{freshness}", project.overview_url)
 
 
-def write_kpi_presentation(output, people, start, end, cutoff, template, market, as_of, *, market_project=None):
+def write_kpi_presentation(output, people, start, end, cutoff, template):
     deck, sample = open_kpi_template(template)
     source_slide_ids = list(deck.slides._sldIdLst)
     deck.core_properties.title = "TDL 研發 KPI 月報"
@@ -916,14 +851,13 @@ def write_kpi_presentation(output, people, start, end, cutoff, template, market,
     add_project_analysis(deck, sample, period, projects, cutoff)
     add_customer_analysis(deck, sample, period, projects, names, types)
     add_application_analysis(deck, sample, period, projects, customer_applications)
-    add_market_analysis(deck, sample, period, as_of, market, applications, market_project)
     add_trio_analysis(deck, sample, period, projects, people)
     for person, entries in people:
         summary = summarize(entries, cutoff)
         add_overview(deck, sample, person, period, summary, cutoff)
         add_important(deck, sample, person, period, summary)
     add_equipment_procurement(deck, sample, period, equipment_procurements(people, cutoff))
-    add_market_project(deck, sample, period, market_project, applications, as_of)
+    add_market_project(deck, sample, period, applications)
     for slide_id in source_slide_ids:
         deck.part.drop_rel(slide_id.rId)
         deck.slides._sldIdLst.remove(slide_id)
