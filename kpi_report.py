@@ -6,24 +6,20 @@ from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
 from io import BytesIO
 from typing import Optional
 from zipfile import BadZipFile
 
 from lxml.etree import XMLSyntaxError
-from openpyxl import load_workbook
-from openpyxl.styles import Font as WorkbookFont
 from pptx import Presentation
-from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
-from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE, PP_PLACEHOLDER
 from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
 from pptx.exc import PackageNotFoundError
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
+from excel_import import CUSTOMER_TYPE_OPTIONS, customer_type_matches
 from market_signals import AI_SERVER, AUTO, CONSUMER, OPTICAL, POWER, RENEWABLE
 from market_project import SECTORS
 
@@ -31,10 +27,11 @@ FONT = "Microsoft JhengHei"
 INK = "25292A"
 TEXT = "313638"
 MUTED = "555D5F"
-ACCENT = "A6371F"
+ACCENT = "2368A8"
 WHITE = "FFFFFF"
-PALE = "F8EEEB"
+PALE = "EAF1F9"
 STRIPE = "F4F4F4"
+NAVY = "14273E"
 EMPTY_VALUES = {"", "-", "--", "n/a", "na", "n.a.", "無", "未填"}
 STATUS_LABELS = {
     "完成": "已完成", "結案": "已完成", "已結案": "已完成",
@@ -50,7 +47,6 @@ TRIO_NAMES = {
     "trio", "triotechnologyinternationalgroup", "triotechnologyinternationalgroupcoltd",
     "三集瑞", "三集瑞科技", "三集瑞科技國際集團", "三集瑞科技國際集團股份有限公司",
 }
-PIE_COLORS = ("A6371F", "2D6271", "A56C23", "536654", "71557B", "5A667A", "AA5663", "747038")
 SERVER = "伺服器／資料中心"
 NETWORK = "一般網通"
 APPLICATION_TERMS = (
@@ -75,6 +71,23 @@ APPLICATION_ACTIONS = {
     OPTICAL: "確認 800G／1.6T 平台的尺寸、功耗與送樣時程。",
     CONSUMER: "核對拉貨、成本目標及新品導入時程。",
 }
+EQUIPMENT_TERMS = re.compile(
+    r"儀器|仪器|設備|设备|機台|机台|實驗桌|实验桌|測試機|测试机|量測機|量测机|"
+    r"測試儀|测试仪|分析儀|分析仪|示波器|可程式電源|可编程电源|溫控器|温控器|"
+    r"壓機|压机|高溫爐|高温炉|均質機|均质机|攪拌機|搅拌机|3d[列打]印機|3d打印机|"
+    r"\b(?:lcr|lrc)\s*meter\b|\b(?:oscilloscope|bh analyzer|impedance analyzer|equipment|instrument)\b",
+    re.IGNORECASE,
+)
+PROCUREMENT_TERMS = re.compile(
+    r"採購|采购|購置|购置|請購|请购|下單|下单|訂購|订购|詢價|询价|比價|比价|報價|报价|"
+    r"到貨|到货|進廠|进厂|到廠|到厂|進場|进场|驗收|验收|交機|交机|"
+    r"\b(?:purchase|procurement|ordered|quotation|delivery|commissioning)\b", re.IGNORECASE,
+)
+EQUIPMENT_STAGES = (
+    ("到貨／驗收", r"已(?:到貨|到货|進廠|进厂|到廠|到厂|進場|进场|交機|交机|驗收|验收)|(?:驗收|验收)(?:完成|通過|通过)|\bdelivered\b"),
+    ("已採購／採購中", r"已(?:採購|采购|購置|购置|訂購|订购|下單|下单|請購|请购)|(?:採購|采购|請購|请购|訂購|订购)中|待(?:到貨|到货|交機|交机)|\bordered\b"),
+    ("計畫／評估", r"計畫|计划|規劃|规划|評估|评估|詢價|询价|比價|比价|報價|报价|待(?:採購|采购|請購|请购|下單|下单)|\bquotation\b"),
+)
 
 
 class KpiTemplateError(ValueError):
@@ -125,6 +138,7 @@ class Project:
     reason: str
     priority: int
     source: int
+    customer_application: str
 
 
 @dataclass(frozen=True)
@@ -139,6 +153,8 @@ class WorkSummary:
     categories: Counter
     statuses: Counter
     important: list
+    projects: list
+    applications: Counter
 
 
 @dataclass(frozen=True)
@@ -165,6 +181,15 @@ class DepartmentProject:
     adopted: bool
 
 
+@dataclass(frozen=True)
+class ProcurementRecord:
+    project: Project
+    owners: str
+    entry: WorkEntry
+    evidence: str
+    stage: str
+
+
 def date_key(entry):
     return entry.activity, entry.updated or "", entry.id
 
@@ -176,7 +201,7 @@ def project_summary(entries, cutoff):
     status = data["執行狀態"]
     customer_status = data["客戶狀態"]
     due = latest.follow_up
-    if due and due < cutoff and status != "已完成":
+    if due and due < cutoff and status not in ("已完成", "暫停開發"):
         priority, reason = 6, "追蹤逾期"
     elif category == "FAE/客訴":
         priority, reason = 5, "客訴案件"
@@ -197,6 +222,7 @@ def project_summary(entries, cutoff):
         customer=data["客戶名稱"], customer_status=customer_status, category=category, status=status,
         follow_up=due, activity=latest.activity, progress=progress,
         details=data["專案內容"], reason=reason, priority=priority, source=progress_entry.id,
+        customer_application=classify_customer_application(entries),
     )
 
 
@@ -258,12 +284,30 @@ def summarize(entries, cutoff):
         sum(project.priority == 6 for project in projects),
         customers,
         types, Counter(project.category for project in projects), Counter(project.status for project in projects),
-        important,
+        important, projects, Counter(project.customer_application for project in projects),
     )
 
 
 def project_priority(project):
     return project.priority, project.activity, project.source
+
+
+def classify_customer_application(entries):
+    # Respect the report's selected application, including the explicit "其他" option.
+    for entry in entries:
+        label = entry.data["客戶類型"]
+        if label:
+            matches = customer_type_matches(label)
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                return "待確認"
+    for field in ("專案名稱", "專案內容", "進度說明"):
+        matches = {match for entry in entries for match in customer_type_matches(entry.data[field])
+                   if match != "其他"}
+        if matches:
+            return next(iter(matches)) if len(matches) == 1 else "待確認"
+    return "未分類"
 
 
 def classify_application(entries):
@@ -303,6 +347,47 @@ def department_projects(people, cutoff):
     return projects, names, types
 
 
+def equipment_evidence(entry):
+    title = clean_text(entry.data.get("專案名稱"))
+    title_equipment = bool(EQUIPMENT_TERMS.search(title))
+    title_purchase = title_equipment and bool(PROCUREMENT_TERMS.search(title))
+    matches = []
+    for field in ("進度說明", "專案內容", "備註"):
+        content = str(entry.data.get(field) or "")
+        clauses = [clean_text(part) for part in re.split(r"[\r\n。；;]+", content) if part.strip()]
+        for clause in clauses:
+            equipment = bool(EQUIPMENT_TERMS.search(clause))
+            purchase = bool(PROCUREMENT_TERMS.search(clause))
+            describes_stage = any(re.search(pattern, clause, re.IGNORECASE) for _, pattern in EQUIPMENT_STAGES)
+            if (purchase and (equipment or title_equipment)) or (title_purchase and (equipment or describes_stage)):
+                matches.append(clause)
+    if title_purchase:
+        matches.append(title)
+    return "；".join(dict.fromkeys(matches))
+
+
+def procurement_stage(evidence):
+    stages = [label for label, pattern in EQUIPMENT_STAGES if re.search(pattern, evidence, re.IGNORECASE)]
+    if len(stages) > 1:
+        return "多階段進度"
+    return stages[0] if stages else "進度待確認"
+
+
+def equipment_procurements(people, cutoff):
+    raw = {entry.id: entry for _, reports in people for entry in reports}
+    owners = {entry.id: person for person, reports in people for entry in reports}
+    records = []
+    for group in group_projects(normalize_work(raw.values())):
+        for entry in group:
+            evidence = equipment_evidence(raw[entry.id])
+            if evidence:
+                participants = "、".join(dict.fromkeys(owners[item.id] for item in group))
+                records.append(ProcurementRecord(project_summary(group, cutoff), participants,
+                                                 entry, evidence, procurement_stage(evidence)))
+                break
+    return sorted(records, key=lambda record: date_key(record.entry), reverse=True)
+
+
 def group_analysis(projects, key):
     groups = defaultdict(list)
     for project in projects:
@@ -328,6 +413,21 @@ def clip(text, limit):
         if units > limit:
             return text[:prefix].rstrip() + "…"
     return text
+
+
+def text_chunks(text, limit):
+    """Split long procurement evidence into table-sized rows without dropping text."""
+    chunk = []
+    units = 0
+    for char in text:
+        width = 2 if unicodedata.east_asian_width(char) in ("W", "F", "A") else 1
+        if units + width > limit:
+            yield "".join(chunk)
+            chunk, units = [], 0
+        chunk.append(char)
+        units += width
+    if chunk:
+        yield "".join(chunk)
 
 
 def format_frame(frame, lines, size, color, bold=False, alignment=PP_ALIGN.LEFT):
@@ -417,67 +517,113 @@ def person_slide(deck, sample, person, period, title):
     return slide
 
 
-def metric_strip(slide, metrics):
+def rounded_panel(slide, x, y, width, height, color):
+    shape = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(x), Inches(y), Inches(width), Inches(height))
+    shape.adjustments[0] = 0.10
+    shape.fill.solid()
+    shape.fill.fore_color.rgb = RGBColor.from_string(color)
+    shape.line.fill.background()
+
+
+def metric_strip(slide, metrics, shaded=False):
+    if shaded:
+        rounded_panel(slide, 0.78, 1.56, 12.03, 1.22, NAVY)
     for index, (label, value) in enumerate(metrics):
         x = 0.92 + index * 3.00
-        text_box(slide, x, 1.72, 2.78, 0.68, str(value), 39, INK, True)
-        text_box(slide, x, 2.43, 2.78, 0.37, label, 16, MUTED)
+        text_box(slide, x, 1.72, 2.78, 0.68, str(value), 39, WHITE if shaded else INK, True)
+        text_box(slide, x, 2.43, 2.78, 0.37, label, 16, PALE if shaded else MUTED)
+
+
+def person_role(summary):
+    roles = {"FAE" if label == "FAE/客訴" else "RD" if label == "研發" else label
+             for label in summary.categories}
+    labels = [role for role in ("FAE", "PM", "RD") if role in roles]
+    return "／".join(labels) + " 工作整理" if labels else "工作整理"
+
+
+def project_customer(project):
+    return "TRIO" if customer_key(project.customer) == "trio" else project.customer or "未填客戶"
 
 
 def add_overview(deck, sample, person, period, summary, cutoff):
-    slide = person_slide(deck, sample, person, period, "工作概況")
+    slide = person_slide(deck, sample, f"{person}｜工作概況與重點成果", period, person_role(summary))
     metric_strip(slide, (
-        ("專案數", summary.project_count), ("客戶數", summary.customer_count),
-        ("已完成專案", summary.completed), ("逾期追蹤", summary.overdue),
-    ))
+        ("專案件數", summary.project_count), ("客戶數", summary.customer_count),
+        ("已完成", summary.completed), ("逾期追蹤", summary.overdue),
+    ), shaded=True)
     if not summary.project_count:
-        text_box(slide, 0.92, 3.05, 11.77, 0.43, "本期沒有可整理的客戶或專案。", 17, MUTED)
+        text_box(slide, 0.92, 3.05, 11.77, 0.43, "本期沒有可整理的工作報告。", 17, MUTED)
         return
     named = sum(len(customer.projects) for customer in summary.customers)
-    unassigned = summary.project_count - named
-    coverage = f"具名客戶專案 {named} 件　未填客戶 {unassigned} 件　工作報告 {summary.report_count} 筆"
-    text_box(slide, 0.92, 2.98, 11.77, 0.37, coverage, 15, ACCENT, True)
-    rows = [("客戶", "客戶類型", "專案", "占比", "已完成", "送樣中", "導入／量產", "逾期")]
-    for customer in summary.customers[:5]:
-        name, category, *counts = customer.row(named)
-        rows.append((clip(name, 23), clip(category, 16), *counts))
-    if summary.customers:
-        data_table(slide, 0.92, 3.49, (2.64, 1.85, 1.02, 1.23, 1.21, 1.18, 1.50, 1.14),
-                   [0.44] + [0.48] * (len(rows) - 1), rows, 13, (2, 3, 4, 5, 6, 7))
-    else:
-        text_box(slide, 0.92, 3.53, 11.77, 0.45, "本期專案的客戶欄位皆未填寫。", 17, MUTED)
-    categories = "　".join(f"{label} {count} 件" for label, count in summary.categories.most_common(4))
-    department_footnote(slide, clip(f"專案類別　{categories}", 92), y=6.45)
-    scope = f"占比以 {named} 件具名專案計算。" if named else "客戶占比待補客戶資料。"
-    if len(summary.customers) > 5:
-        scope += "其餘客戶見簡報備註。"
-    department_footnote(slide, f"{scope}逾期判定日 {cutoff:%Y/%m/%d}。", y=6.76)
-    notes = ["全部客戶明細", coverage]
+    statuses = "　".join(f"{label} {count} 件" for label, count in summary.statuses.most_common(4))
+    text_box(slide, 0.92, 2.85, 11.77, 0.32,
+             clip(f"{statuses}　｜　工作報告 {summary.report_count} 筆", 112), 15, ACCENT, True)
+    text_box(slide, 0.92, 3.23, 7.05, 0.27, "工作內容｜主要客戶", 15, ACCENT, True)
+    text_box(slide, 8.23, 3.23, 4.46, 0.27, "主要客戶應用", 15, ACCENT, True)
+    customers = [("客戶", "專案", "完成", "送樣", "導入／量產")]
+    for customer in summary.customers[:4]:
+        name, _, count, _, done, sampling, adopted, _ = customer.row(named)
+        customers.append((clip(name, 28), count, done, sampling, adopted))
+    data_table(slide, 0.92, 3.57, (2.66, 0.96, 0.96, 0.96, 1.50),
+               [0.33] * len(customers), customers, 11.5, (1, 2, 3, 4))
+    applications = [("應用分類", "專案", "完成")]
+    for label, count in summary.applications.most_common(4):
+        done = sum(p.customer_application == label and p.status == "已完成" for p in summary.projects)
+        applications.append((clip(label, 30), count, done))
+    data_table(slide, 8.23, 3.57, (2.64, 0.91, 0.91),
+               [0.33] * len(applications), applications, 11.5, (1, 2))
+    text_box(slide, 0.92, 5.35, 11.77, 0.28, "本期工作重點", 16, ACCENT, True)
+    highlights = sorted(summary.important, key=project_priority, reverse=True)[:3]
+    for index, project in enumerate(highlights):
+        x = 0.92 + 3.99 * index
+        rounded_panel(slide, x, 5.68, 3.70, 1.02, PALE)
+        title = f"{project_customer(project)}｜{project.title}"
+        text_box(slide, x + 0.12, 5.78, 3.46, 0.26, clip(title, 35), 12.5, INK, True)
+        text_box(slide, x + 0.12, 6.06, 3.46, 0.58, clip(project.progress or "尚未填寫進度。", 77), 11.5, TEXT)
+    department_footnote(slide, f"依本期最近紀錄統計，未填客戶 {summary.project_count - named} 件。全部客戶及專案分類數據見簡報備註。", y=6.78)
+    notes = ["全部客戶明細", f"專案 {summary.project_count} 件；報告 {summary.report_count} 筆"]
     for customer in summary.customers:
         name, category, total, share, done, sampling, adopted, late = customer.row(named)
         notes.append(f"{name}　{category}　{total} 件（{share}）　完成 {done}　送樣 {sampling}　導入或量產 {adopted}　逾期 {late}")
-    for label, counter in (("客戶類型", summary.customer_types), ("專案類別", summary.categories), ("執行狀態", summary.statuses)):
+    for label, counter in (("客戶應用", summary.applications), ("專案類別", summary.categories), ("執行狀態", summary.statuses)):
         notes.extend(["", label, *(f"{category}　{count}" for category, count in counter.most_common())])
+    notes.extend(["", f"逾期判定日 {cutoff:%Y/%m/%d}", *(project_note(p) for p in highlights)])
     slide.notes_slide.notes_text_frame.text = "\n".join(notes)
 
 
 def add_important(deck, sample, person, period, summary):
-    slide = person_slide(deck, sample, person, period, "重要專案")
+    slide = person_slide(deck, sample, person, period, person_role(summary))
+    text_box(slide, 0.92, 1.61, 11.77, 0.32, "關鍵專案／執行進展", 16, ACCENT, True)
     if not summary.important:
         text_box(slide, 0.92, 2.04, 11.77, 0.55, "本期沒有可整理的專案。", 20, MUTED)
         return
-    rows = [("客戶與導入階段", "專案與執行狀態", "最新進度", "下階段追蹤")]
+    rows = [("客戶／應用", "專案", "需求及最新進度", "狀態／追蹤")]
     for project in summary.important:
-        customer = "TRIO" if customer_key(project.customer) == "trio" else project.customer
-        identity = f"{clip(project.title, 44)}\n{clip(f'{project.category}　{project.status}', 24)}"
         rows.append((
-            f"{clip(customer or '未填客戶', 27)}\n{clip(project.customer_status or '階段未填', 17)}", identity,
-            clip(project.progress or "尚未填寫進度。", 75), f"{clip(project.reason, 20)}\n{follow_up_label(project)}",
+            f"{clip(project_customer(project), 24)}\n{clip(project.customer_application, 24)}",
+            clip(project.title, 38),
+            clip(project.progress or "尚未填寫進度。", 118),
+            f"{clip(project.status + '／' + (project.customer_status or '階段未填'), 27)}\n{follow_up_label(project)}",
         ))
-    data_table(slide, 0.92, 1.74, (2.15, 3.15, 4.14, 2.33),
-               [0.49] + [1.05] * (len(rows) - 1), rows, 14)
-    department_footnote(slide, f"優先列出最多 {IMPORTANT_LIMIT} 件，再按客戶彙整。完整進度與來源見簡報備註。", y=6.75)
-    slide.notes_slide.notes_text_frame.text = "\n\n".join(project_note(project) for project in summary.important)
+    data_table(slide, 0.92, 2.02, (2.35, 2.65, 4.67, 2.10),
+               [0.38] + [0.69] * (len(rows) - 1), rows, 12.5)
+    text_box(slide, 0.92, 5.34, 11.77, 0.30, "後續追蹤重點", 16, ACCENT, True)
+    pending = sorted(
+        (project for project in summary.projects if project.status not in ("已完成", "暫停開發")),
+        key=lambda project: (project.follow_up is None, project.follow_up or date.max, -project.priority),
+    )
+    for index, project in enumerate(pending[:3]):
+        identity = f"{project_customer(project)}｜{project.title}"
+        detail = f"{project.reason}・{follow_up_label(project)}"
+        text_box(slide, 0.92, 5.76 + index * 0.34, 11.77, 0.31,
+                 clip(f"• {identity}　{detail}", 112), 13, TEXT)
+    if not pending:
+        text_box(slide, 0.92, 5.76, 11.77, 0.30, "本期專案均已完成或暫停開發。", 14, MUTED)
+    department_footnote(slide, "依專案追蹤優先順序整理。完整關鍵專案進度、追蹤清單與來源見簡報備註。", y=6.80)
+    slide.notes_slide.notes_text_frame.text = "\n\n".join([
+        "關鍵專案／執行進展", *(project_note(project) for project in summary.important),
+        "後續追蹤明細", *(project_note(project) for project in pending),
+    ])
 
 
 def follow_up_label(project):
@@ -487,7 +633,7 @@ def follow_up_label(project):
 def project_note(project):
     return (
         f"{project.title}\n客戶 {project.customer or '未填寫'}　客戶階段 {project.customer_status or '未填寫'}\n"
-        f"專案類別 {project.category}　執行狀態 {project.status}　追蹤 {follow_up_label(project)}\n"
+        f"客戶應用 {project.customer_application}　專案類別 {project.category}　執行狀態 {project.status}　追蹤 {follow_up_label(project)}\n"
         f"最近更新 {project.activity:%Y/%m/%d}　來源報告 #{project.source}\n"
         f"專案內容 {project.details or '未填寫'}\n進度 {project.progress or '未填寫'}"
     )
@@ -601,32 +747,90 @@ def add_trio_analysis(deck, sample, period, projects, people):
         slide.notes_slide.notes_text_frame.text = "\n\n".join(notes)
 
 
+def add_equipment_procurement(deck, sample, period, records):
+    if not records:
+        return
+    counts = Counter(record.stage for record in records)
+    entries = [(record, chunk) for record in records for chunk in text_chunks(record.evidence, 124)]
+    page_size = 4
+    pages = (len(entries) + page_size - 1) // page_size
+    for page in range(pages):
+        section = f"硬體設備｜採購相關專案　{page + 1}／{pages}"
+        slide = person_slide(deck, sample, section, period, "研發儀器採購報告")
+        text_box(slide, 0.92, 1.65, 11.77, 0.35, f"採購相關專案 {len(records)} 件", 21, INK, True)
+        stages = "　".join(f"{stage} {count} 件" for stage, count in counts.most_common())
+        text_box(slide, 0.92, 2.12, 11.77, 0.42, clip(stages, 119), 14, ACCENT, True)
+        rows = [("儀器／採購專案", "負責人員", "採購進度與需求", "回報日期／階段")]
+        notes = []
+        seen = set()
+        for record, chunk in entries[page * page_size:(page + 1) * page_size]:
+            rows.append((clip(record.project.title, 42), clip(record.owners, 26),
+                         chunk, f"{record.entry.activity:%Y/%m/%d}\n{record.stage}"))
+            if record.entry.id in seen:
+                continue
+            seen.add(record.entry.id)
+            notes.append(f"{record.project.title}　{record.owners}　{record.stage}\n"
+                         f"回報日期 {record.entry.activity:%Y/%m/%d}　來源報告 #{record.entry.id}\n"
+                         f"採購相關紀錄 {record.evidence}\n"
+                         f"專案內容 {record.entry.data.get('專案內容') or '未填寫'}\n"
+                         f"進度 {record.entry.data.get('進度說明') or '未填寫'}\n"
+                         f"備註 {record.entry.data.get('備註') or '未填寫'}")
+        data_table(slide, 0.92, 2.69, (2.65, 1.88, 5.12, 2.12),
+                   [0.40] + [0.86] * (len(rows) - 1), rows, 12.5)
+        department_footnote(slide, "依報告中的儀器與採購相關文字彙整，件數以專案計。完整原始文字及來源見簡報備註。", y=6.76)
+        slide.notes_slide.notes_text_frame.text = "\n\n".join(notes)
+
+
 def add_application_analysis(deck, sample, period, projects, groups):
-    slide = person_slide(deck, sample, "部門研發 KPI 月報", period, "應用分析")
     counts = dict(groups)
     unknown = len(counts.get("未分類", []))
     uncertain = len(counts.get("待確認", []))
-    metric_strip(slide, (
-        ("辨識出應用的專案", len(projects) - unknown - uncertain),
-        ("未分類專案", unknown), ("應用待確認專案", uncertain),
-    ))
-    if not projects:
-        text_box(slide, 0.92, 3.14, 11.77, 0.5, "所選期間沒有可辨識應用的專案。", 17, MUTED)
-        return
-    visible = groups[:5]
-    if len(groups) > 5:
-        visible.append(("其他應用", [entry for _, group in groups[5:] for entry in group]))
-    values = [
-        (label, len(group), percent(len(group), len(projects)), completed(group), overdue(group))
-        for label, group in visible
-    ]
-    department_table(slide, (4.15, 1.91, 1.90, 1.90, 1.91),
-                     ("推估應用", "專案", "占全體", "已完成", "逾期追蹤"), values, (1, 2, 3, 4))
-    department_footnote(slide, "依案名、客戶類型、內容與進度辨識主要應用。線索不足或同分案件另列。")
-    slide.notes_slide.notes_text_frame.text = "\n".join([
-        "各應用專案明細", *(f"{label}　{len(group)} 件" for label, group in groups),
-        "", "每個專案最多計入一個應用。案名的權重高於內文或進度。多個應用同分時列為待確認。",
-    ])
+    order = (*CUSTOMER_TYPE_OPTIONS, "待確認", "未分類")
+    ordered = [(label, counts[label]) for label in order if label in counts]
+    page_size = 6
+    pages = max(1, (len(ordered) + page_size - 1) // page_size)
+    for page in range(pages):
+        section = f"應用分類總覽　{page + 1}／{pages}" if pages > 1 else "應用分類總覽"
+        slide = person_slide(deck, sample, section, period, "客戶應用分類")
+        metric_strip(slide, (
+            ("全部專案", len(projects)), ("已辨識應用", len(projects) - unknown - uncertain),
+            ("待確認", uncertain), ("未分類", unknown),
+        ))
+        if not projects:
+            text_box(slide, 0.92, 3.14, 11.77, 0.50, "所選期間沒有可整理的專案。", 17, MUTED)
+            return
+        values = [(label, len(group), percent(len(group), len(projects)), completed(group),
+                   sum(entry.adopted for entry in group), overdue(group))
+                  for label, group in ordered[page * page_size:(page + 1) * page_size]]
+        department_table(slide, (3.26, 1.50, 1.70, 1.60, 2.00, 1.71),
+                         ("客戶應用", "專案", "占比", "已完成", "導入／量產", "逾期"), values, (1, 2, 3, 4, 5))
+        department_footnote(slide, "優先依報告的客戶類型分類，缺少類型時辨識案名與內容。每案僅計一次。", y=6.75)
+
+    for label, group in ordered:
+        slide = person_slide(deck, sample, "部門研發 KPI 月報｜客戶應用", period, clip(label, 45))
+        customers = group_analysis((entry for entry in group if entry.project.customer),
+                                   lambda entry: customer_key(entry.project.customer))
+        metric_strip(slide, (("專案件數", len(group)), ("客戶數", len(customers)),
+                             ("已完成", completed(group)), ("導入／量產", sum(e.adopted for e in group))))
+        names = "　".join(f"{project_customer(entries[0].project)} {len(entries)} 件"
+                          for _, entries in customers[:5])
+        text_box(slide, 0.92, 2.87, 11.77, 0.32,
+                 clip(f"主要客戶　{names or '未填客戶'}　｜　逾期 {overdue(group)} 件", 116), 14, ACCENT, True)
+        text_box(slide, 0.92, 3.28, 11.77, 0.29, "重點專案與進展", 15, ACCENT, True)
+        rows = [("客戶", "專案", "最新進度", "狀態與追蹤")]
+        ranked = sorted(group, key=lambda entry: project_priority(entry.project), reverse=True)
+        for entry in ranked[:4]:
+            project = entry.project
+            rows.append((clip(project_customer(project), 24), clip(project.title, 45),
+                         clip(project.progress or "尚未填寫進度。", 97),
+                         f"{clip(project.status, 22)}\n{follow_up_label(project)}"))
+        data_table(slide, 0.92, 3.64, (2.10, 2.90, 4.57, 2.20),
+                   [0.35] + [0.64] * (len(rows) - 1), rows, 12)
+        department_footnote(slide, "列出最多四件重點專案。各客戶件數、全部專案內容及來源見簡報備註。", y=6.78)
+        notes = ["客戶及專案件數", *(f"{project_customer(entries[0].project)}　{len(entries)} 件"
+                                  for _, entries in customers), "", "全部專案明細"]
+        notes.extend(project_note(entry.project) for entry in ranked)
+        slide.notes_slide.notes_text_frame.text = "\n\n".join(notes)
 
 
 def market_follow_up(signal, group):
@@ -671,72 +875,13 @@ def add_market_analysis(deck, sample, period, as_of, market, applications, marke
         *notes,
         "AI 伺服器補充展望。TrendForce 於 2026-12-01 下修 2027 年出貨成長展望，並指出供電及管制可能影響後續建置時程。\n"
         "https://www.trendforce.com.tw/research/download/RP261201HE",
-        (f"市場分析專案最近查核日 {market_project.checked_on:%Y/%m/%d}。研究摘要與圖表見簡報末段。\n"
+        (f"市場分析專案最近查核日 {market_project.checked_on:%Y/%m/%d}。研究摘要與數據見簡報末段。\n"
          f"{market_project.overview_url}" if market_project else "本次未能讀取市場分析專案的同步資料。"),
     ])
 
 
-class MarketChartData(CategoryChartData):
-    def __init__(self, title, unit, points, source):
-        values = [value for _, value in points]
-        precision = min(10, max(0, max(-Decimal(str(value)).normalize().as_tuple().exponent for value in values)))
-        format_code = "#,##0" + ("." + "0" * precision if precision else "")
-        if unit == "%":
-            format_code += '"%"'
-        super().__init__(number_format=format_code)
-        self.categories = [label for label, _ in points]
-        self.add_series(f"{title}（{unit}）", values)
-        self.points = points
-        self.source = source
-
-    @property
-    def xlsx_blob(self):
-        workbook = load_workbook(BytesIO(super().xlsx_blob))
-        sheet = workbook.active
-        sheet["A1"] = "類別或期間"
-        sheet["B1"].data_type = "s"
-        sheet["B1"].hyperlink = None
-        for row, (label, _) in enumerate(self.points, 2):
-            category = sheet.cell(row, 1, label)
-            category.data_type = "s"
-            category.hyperlink = None
-        sheet.cell(len(self.points) + 3, 1, f"來源：{self.source}").data_type = "s"
-        for row in sheet.iter_rows():
-            for cell in row:
-                cell.font = WorkbookFont(name=FONT, bold=cell.row == 1)
-        sheet.column_dimensions["A"].width = 25
-        sheet.column_dimensions["B"].width = 32
-        result = BytesIO()
-        workbook.save(result)
-        return result.getvalue()
-
-
-def market_pie(slide, title, unit, points, source, *, y=2.03):
-    data = MarketChartData(title, unit, points, source)
-    chart = slide.shapes.add_chart(
-        XL_CHART_TYPE.PIE, Inches(0.92), Inches(y), Inches(5.60), Inches(3.80), data,
-    ).chart
-    chart.has_legend = False
-    chart.has_title = False
-    total = sum(value for _, value in points)
-    for point, color in zip(chart.series[0].points, PIE_COLORS):
-        point.format.fill.solid()
-        point.format.fill.fore_color.rgb = RGBColor.from_string(color)
-        point.format.line.color.rgb = RGBColor.from_string(WHITE)
-    text_box(slide, 6.89, y + 0.08, 5.53, 0.30, f"合計 {display_value(total)} {unit}", 17, INK, True)
-    for index, ((label, value), color) in enumerate(zip(points, PIE_COLORS)):
-        row_y = y + 0.62 + index * 0.33
-        swatch = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(6.91), Inches(row_y + 0.06), Inches(0.16), Inches(0.16))
-        swatch.fill.solid()
-        swatch.fill.fore_color.rgb = RGBColor.from_string(color)
-        swatch.line.fill.background()
-        text_box(slide, 7.18, row_y, 3.00, 0.27, clip(label, 32), 14, TEXT)
-        text_box(slide, 10.22, row_y, 2.46, 0.27, f"{display_value(value)} {unit}　{percent(value, total)}",
-                 14, TEXT, align=PP_ALIGN.RIGHT)
-
-
 def display_value(value):
-    return f"{value:,.10g}" if abs(value) < 10**10 else f"{value:,.0f}"
+    return f"{value:,}"
 
 
 def market_link(slide, x, y, width, label, url):
@@ -747,12 +892,15 @@ def market_link(slide, x, y, width, label, url):
 def add_market_project(deck, sample, period, project, applications, as_of):
     slide = person_slide(deck, sample, "部門研發 KPI 月報", period, "六大市場專案件數")
     classified = dict(applications)
-    points = tuple((name, len(classified.get(POWER if name == "電源轉換" else name, []))) for name in SECTORS)
-    if any(value for _, value in points):
-        market_pie(slide, "去重專案件數", "件", points, f"TDL 研發工作報告 {period}")
-        department_footnote(slide, "占比以六大市場的專案合計為分母。其他應用及未分類案件列於應用分析。", y=6.45)
-    else:
-        text_box(slide, 0.92, 2.02, 11.77, 0.50, "本期六大市場沒有可歸類的專案。", 18, MUTED)
+    groups = [(name, classified.get(POWER if name == "電源轉換" else name, [])) for name in SECTORS]
+    total = sum(len(group) for _, group in groups)
+    rows = [(name, len(group), percent(len(group), total), completed(group),
+             sum(entry.adopted for entry in group), overdue(group)) for name, group in groups]
+    department_table(slide, (3.26, 1.50, 1.70, 1.60, 2.00, 1.71),
+                     ("市場方向", "專案", "六大市場占比", "已完成", "導入／量產", "逾期"),
+                     rows, (1, 2, 3, 4, 5), y=2.18)
+    text_box(slide, 0.92, 1.66, 11.77, 0.34, f"六大市場合計 {total} 件", 19, INK, True)
+    department_footnote(slide, "市場分類依案名、應用及內容辨識。其餘應用專案請見客戶應用分類。", y=6.45)
     if project is None:
         department_footnote(slide, "市場分析專案同步資料暫時無法讀取。市場需求對照仍提供公開產業資料。", y=6.77)
         return
@@ -760,36 +908,38 @@ def add_market_project(deck, sample, period, project, applications, as_of):
     market_link(slide, 0.92, 6.77, 11.77, f"市場分析專案　查核日 {project.checked_on:%Y/%m/%d}{freshness}", project.overview_url)
 
     for sector in project.sectors:
-        pies = [metric for metric in sector.metrics if metric.kind == "composition"]
-        text_metrics = [metric for metric in sector.metrics if metric.kind != "composition"]
-        for metric in pies:
-            slide = person_slide(deck, sample, "市場分析專案", period, sector.name)
-            text_box(slide, 0.92, 1.61, 11.77, 0.37, f"{metric.title}（{metric.unit}）", 19, INK, True)
-            credit = metric_credit(metric)
-            market_pie(slide, metric.title, metric.unit, metric.points,
-                       f"{credit}　{metric.source_url}　{metric.condition}", y=2.00)
-            text_box(slide, 0.92, 5.88, 11.77, 0.58, metric.condition, 13, TEXT)
-            market_link(slide, 0.92, 6.50, 11.77, credit, metric.source_url)
-            research_note(slide, sector, (metric,), project.checked_on)
-        if text_metrics or not pies:
-            for start in range(0, max(1, len(text_metrics)), 3):
-                metrics = text_metrics[start:start + 3]
+        for metric in sector.metrics or (None,):
+            points = metric.points if metric else ()
+            page_size = 8
+            for start in range(0, max(1, len(points)), page_size):
                 slide = person_slide(deck, sample, "市場分析專案", period, sector.name)
-                text_box(slide, 0.92, 1.60, 11.77, 0.36, sector.topic, 19, INK, True)
-                text_box(slide, 0.92, 2.02, 11.77, 0.84, sector.summary, 16, TEXT)
-                if metrics:
-                    rows = [("市場指標", "數值", "條件與來源")]
-                    for metric in metrics:
-                        rows.append((clip(metric.title, 37), clip(metric_values(metric), 87),
-                                     f"{clip(metric.condition, 100)}\n{clip(metric_credit(metric), 49)}"))
-                    table = data_table(slide, 0.92, 3.00, (2.68, 4.23, 4.86),
-                                       [0.40] + [0.99] * len(metrics), rows, 12.5)
-                    for index, metric in enumerate(metrics, 1):
-                        table.cell(index, 2).text_frame.paragraphs[-1].runs[0].hyperlink.address = metric.source_url
+                text_box(slide, 0.92, 1.58, 11.77, 0.34, clip(sector.topic, 95), 18, INK, True)
+                text_box(slide, 0.92, 1.97, 11.77, 0.66, sector.summary, 13, TEXT)
+                if metric:
+                    title = f"{metric.title}（{metric.unit}）"
+                    if len(points) > page_size:
+                        title += f"　{start // page_size + 1}／{(len(points) + page_size - 1) // page_size}"
+                    text_box(slide, 0.92, 2.65, 11.77, 0.29, clip(title, 115), 15, ACCENT, True)
+                    values = points[start:start + page_size]
+                    total = sum(value for _, value in points)
+                    if metric.kind == "composition":
+                        rows = [("類別或期間", f"數值（{metric.unit}）", "占比")] + [
+                            (label, display_value(value), percent(value, total)) for label, value in values]
+                        widths = (6.1, 3.1, 2.57)
+                        number_columns = (1, 2)
+                    else:
+                        rows = [("類別或期間", f"數值（{metric.unit}）")] + [
+                            (label, display_value(value)) for label, value in values]
+                        widths = (7.4, 4.37)
+                        number_columns = (1,)
+                    data_table(slide, 0.92, 2.99, widths, [0.36] + [0.32] * len(values),
+                               rows, 12.5, number_columns)
+                    text_box(slide, 0.92, 6.02, 11.77, 0.40, metric.condition, 11.5, TEXT)
+                    market_link(slide, 0.92, 6.49, 11.77, metric_credit(metric), metric.source_url)
                 else:
-                    text_box(slide, 0.92, 3.32, 11.77, 0.42, "目前研究頁提供技術動向，數值待確認。", 16, MUTED)
-                department_footnote(slide, clip(f"研發追蹤　{sector.action}", 101), y=6.53)
-                research_note(slide, sector, metrics, project.checked_on)
+                    text_box(slide, 0.92, 3.10, 11.77, 0.50, "研究頁目前提供技術動向，數值待確認。", 16, MUTED)
+                    text_box(slide, 0.92, 4.05, 11.77, 1.0, sector.action, 15, TEXT)
+                research_note(slide, sector, (metric,) if metric else (), project.checked_on)
 
 
 def metric_credit(metric):
@@ -818,15 +968,17 @@ def write_kpi_presentation(output, people, start, end, cutoff, template, market,
     period = start if start == end else f"{start} 至 {end}"
     projects, names, types = department_projects(people, cutoff)
     applications = group_analysis(projects, lambda entry: entry.application)
+    customer_applications = group_analysis(projects, lambda entry: entry.project.customer_application)
     add_project_analysis(deck, sample, period, projects, cutoff)
     add_customer_analysis(deck, sample, period, projects, names, types)
-    add_application_analysis(deck, sample, period, projects, applications)
+    add_application_analysis(deck, sample, period, projects, customer_applications)
     add_market_analysis(deck, sample, period, as_of, market, applications, market_project)
     add_trio_analysis(deck, sample, period, projects, people)
     for person, entries in people:
         summary = summarize(entries, cutoff)
         add_overview(deck, sample, person, period, summary, cutoff)
         add_important(deck, sample, person, period, summary)
+    add_equipment_procurement(deck, sample, period, equipment_procurements(people, cutoff))
     add_market_project(deck, sample, period, market_project, applications, as_of)
     for slide_id in source_slide_ids:
         deck.part.drop_rel(slide_id.rId)
