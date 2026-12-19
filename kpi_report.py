@@ -875,13 +875,9 @@ def add_market_analysis(deck, sample, period, as_of, market, applications, marke
         *notes,
         "AI 伺服器補充展望。TrendForce 於 2026-12-01 下修 2027 年出貨成長展望，並指出供電及管制可能影響後續建置時程。\n"
         "https://www.trendforce.com.tw/research/download/RP261201HE",
-        (f"市場分析專案最近查核日 {market_project.checked_on:%Y/%m/%d}。研究摘要與數據見簡報末段。\n"
+        (f"市場分析專案最近查核日 {market_project.checked_on:%Y/%m/%d}。\n"
          f"{market_project.overview_url}" if market_project else "本次未能讀取市場分析專案的同步資料。"),
     ])
-
-
-def display_value(value):
-    return f"{value:,}"
 
 
 def market_link(slide, x, y, width, label, url):
@@ -906,58 +902,6 @@ def add_market_project(deck, sample, period, project, applications, as_of):
         return
     freshness = "（最近一次同步，已超過兩週）" if (as_of - project.checked_on).days > 14 else ""
     market_link(slide, 0.92, 6.77, 11.77, f"市場分析專案　查核日 {project.checked_on:%Y/%m/%d}{freshness}", project.overview_url)
-
-    for sector in project.sectors:
-        for metric in sector.metrics or (None,):
-            points = metric.points if metric else ()
-            page_size = 8
-            for start in range(0, max(1, len(points)), page_size):
-                slide = person_slide(deck, sample, "市場分析專案", period, sector.name)
-                text_box(slide, 0.92, 1.58, 11.77, 0.34, clip(sector.topic, 95), 18, INK, True)
-                text_box(slide, 0.92, 1.97, 11.77, 0.66, sector.summary, 13, TEXT)
-                if metric:
-                    title = f"{metric.title}（{metric.unit}）"
-                    if len(points) > page_size:
-                        title += f"　{start // page_size + 1}／{(len(points) + page_size - 1) // page_size}"
-                    text_box(slide, 0.92, 2.65, 11.77, 0.29, clip(title, 115), 15, ACCENT, True)
-                    values = points[start:start + page_size]
-                    total = sum(value for _, value in points)
-                    if metric.kind == "composition":
-                        rows = [("類別或期間", f"數值（{metric.unit}）", "占比")] + [
-                            (label, display_value(value), percent(value, total)) for label, value in values]
-                        widths = (6.1, 3.1, 2.57)
-                        number_columns = (1, 2)
-                    else:
-                        rows = [("類別或期間", f"數值（{metric.unit}）")] + [
-                            (label, display_value(value)) for label, value in values]
-                        widths = (7.4, 4.37)
-                        number_columns = (1,)
-                    data_table(slide, 0.92, 2.99, widths, [0.36] + [0.32] * len(values),
-                               rows, 12.5, number_columns)
-                    text_box(slide, 0.92, 6.02, 11.77, 0.40, metric.condition, 11.5, TEXT)
-                    market_link(slide, 0.92, 6.49, 11.77, metric_credit(metric), metric.source_url)
-                else:
-                    text_box(slide, 0.92, 3.10, 11.77, 0.50, "研究頁目前提供技術動向，數值待確認。", 16, MUTED)
-                    text_box(slide, 0.92, 4.05, 11.77, 1.0, sector.action, 15, TEXT)
-                research_note(slide, sector, (metric,) if metric else (), project.checked_on)
-
-
-def metric_credit(metric):
-    label = f"{metric.evidence}　{metric.publisher}"
-    return f"{label}　{metric.source_date:%Y/%m/%d}" if metric.source_date else label
-
-
-def metric_values(metric):
-    return "、".join(f"{label} {display_value(value)} {metric.unit}" for label, value in metric.points)
-
-
-def research_note(slide, sector, metrics, checked_on):
-    market_link(slide, 0.92, 6.83, 11.77, f"{sector.name}研究頁　查核日 {checked_on:%Y/%m/%d}", sector.page_url)
-    slide.notes_slide.notes_text_frame.text = "\n\n".join([
-        f"{sector.topic}\n{sector.summary}\n{sector.action}", sector.page_url,
-        *(f"{metric.title}（{metric.unit}）\n{metric_values(metric)}\n{metric_credit(metric)}\n"
-          f"{metric.condition}\n{metric.source_url}" for metric in metrics),
-    ])
 
 
 def write_kpi_presentation(output, people, start, end, cutoff, template, market, as_of, *, market_project=None):
