@@ -1169,14 +1169,14 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
       {% endif %}
     </div>
     {% if admin %}
-      <p id="report-month-note" class="muted">月份以報告的更新日期為準，未填時依序採用開案日期和系統更新時間。產生月報時，兩欄留空會使用本月。</p>
+      <p id="report-month-note" class="muted">總覽與 PPT 月報依報告的更新日期判定月份，未填時依序採用開案日期和系統更新時間。Excel 匯出設定可另選更新日期範圍。</p>
     {% endif %}
     <button>搜尋</button>
     {% if export_filters %}<a href="{{url_for('home')}}">清除篩選</a>{% endif %}
     <a class="btn" href="{{url_for('import_reports')}}">匯入 Excel</a>
-    <a class="btn" href="{{url_for('export_options' if admin else 'export', **export_filters)}}">匯出 Excel</a>
+    <a class="btn" href="{{url_for('export_options', **export_filters)}}">匯出 Excel</a>
+    <button type="submit" formaction="{{url_for('monthly_report_options')}}">產生月報（Excel）</button>
     {% if admin %}
-      <button type="submit" formaction="{{url_for('monthly_report')}}">產生月報（Excel）</button>
       <button type="submit" formaction="{{url_for('monthly_kpi')}}">產生 KPI 月報（PPT）</button>
       <p class="muted">KPI 月報依所選月份統計所有人員的工作報告及六大市場專案件數。</p>
     {% endif %}
@@ -2760,6 +2760,7 @@ def manager_sheets(workbook, reports, selected_columns):
 EXPORT_DATE_FIELDS = (OPENING_DATE, "更新日期", "預計結案日期", FOLLOW_UP_DATE)
 EXPORT_METADATA_FIELDS = ("系統編號", "帳號", "報告狀態", "來源", "系統更新時間")
 EXPORT_COLUMNS = (*FIELDS, *EXPORT_METADATA_FIELDS)
+MONTHLY_EXPORT_COLUMNS = (*EXPORT_COLUMNS, "報告月份")
 EXPORT_LONG_FIELDS = ("專案內容", "進度說明", "備註", "圖", "來源")
 EXPORT_WIDTHS = {"圖": 39.6, "備註": 24, "來源": 28, "系統更新時間": 35}
 EXPORT_WRAPPED_FIELDS = (*RICH_FIELDS, "專案名稱", "備註", "圖")
@@ -2993,13 +2994,16 @@ def write_report_table(sheet, reports, layout, monthly=False, *, prepared, overf
             "報告狀態": report_state(report["state"]), "來源": report["source"],
             "系統更新時間": report["updated"],
         }
-        if monthly:
-            values["報告月份"] = report_month(report, data)
         for label in EXPORT_DATE_FIELDS:
             raw = data.get(label, "")
             values[label] = calendar_date(raw) or raw
         if use_update_date:
-            values["更新日期"] = report_update_date(report, data) or values["更新日期"]
+            update_date = report_update_date(report, data)
+            values["更新日期"] = update_date or values["更新日期"]
+            if monthly:
+                values["報告月份"] = update_date.isoformat()[:7] if update_date else ""
+        elif monthly:
+            values["報告月份"] = report_month(report, data)
         height = sheet.sheet_format.defaultRowHeight
         for index, (label, style, width, wrap, font_size) in enumerate(body_columns, 1):
             cell = sheet.cell(row_number, index)
@@ -3047,7 +3051,7 @@ def write_report_sheets(workbook, reports, directory, summary=None, monthly=Fals
     if summary is not None:
         write_report_table(
             summary, reports, default_layout, prepared=prepared, overflow=overflow, admin_summary=admin_summary,
-            selected_columns=selected_columns, use_update_date=admin_summary,
+            selected_columns=selected_columns, use_update_date=True,
         )
     personnel = {}
     for report, data in reports:
@@ -3065,12 +3069,13 @@ def write_report_sheets(workbook, reports, directory, summary=None, monthly=Fals
         sheet = workbook.create_sheet(title)
         write_report_table(
             sheet, rows, layouts[owner] or default_layout, monthly, prepared=prepared, overflow=overflow,
-            selected_columns=selected_columns, use_update_date=admin_summary,
+            selected_columns=selected_columns, use_update_date=True,
         )
         sheets.append(sheet)
     if monthly and not sheets:
         sheet = workbook.create_sheet("無符合資料")
-        write_report_table(sheet, [], default_layout, monthly, prepared=prepared, overflow=overflow)
+        write_report_table(sheet, [], default_layout, monthly, prepared=prepared, overflow=overflow,
+                           selected_columns=selected_columns, use_update_date=True)
         return [sheet]
     if detail := write_full_text_sheet(
         workbook, overflow, show_report_id=selected_columns is None or "系統編號" in selected_columns,
@@ -3222,9 +3227,9 @@ EXPORT_OPTIONS_TEMPLATE = """
   .export-error{color:#a12222;font-weight:600}
 </style>
 <section class="export-settings" aria-labelledby="export-title">
-  <h2 id="export-title">匯出 Excel 設定</h2>
+  <h2 id="export-title">{{'Excel 月報設定' if monthly else '匯出 Excel 設定'}}</h2>
   {% if error %}<p class="export-error" role="alert">{{error}}</p>{% endif %}
-  <form method="get" action="{{url_for('export')}}">
+  <form method="get" action="{{url_for('monthly_report' if monthly else 'export')}}">
     <input type="hidden" name="select_columns" value="1">
     {% for key, value in filters.items() if key not in ('from_month','to_month') %}
       <input type="hidden" name="{{key}}" value="{{value}}">
@@ -3235,7 +3240,7 @@ EXPORT_OPTIONS_TEMPLATE = """
         <label>起始月份<input type="month" name="from_month" value="{{filters.get('from_month','')}}"></label>
         <label>結束月份<input type="month" name="to_month" value="{{filters.get('to_month','')}}"></label>
       </div>
-      <p class="muted">依報告的更新日期篩選，未填或無效時採系統更新時間。留空可匯出不限月份的報告。</p>
+      <p class="muted">依報告的更新日期篩選，未填或無效時採系統更新時間。{{'兩欄留空使用本月，只填一欄則匯出該月份。' if monthly else '留空可匯出不限月份的報告。'}}</p>
       {% if extra_filters %}<p class="muted">已套用總覽的人員、關鍵字或報告狀態篩選條件。</p>{% endif %}
     </fieldset>
     <fieldset>
@@ -3250,10 +3255,10 @@ EXPORT_OPTIONS_TEMPLATE = """
           <label><input type="checkbox" name="columns" value="{{column}}" {% if column in selected %}checked{% endif %}>{{column}}</label>
         {% endfor %}
       </div>
-      <p class="muted">欄位設定套用到匯總及所有人員工作表，統計工作表依所選欄位產生。</p>
+      <p class="muted">欄位設定套用至報告工作表。{% if manager and not monthly %}統計工作表依所選欄位產生。{% elif not manager %}匯出範圍為你的個人報告。{% endif %}</p>
     </fieldset>
     <div class="export-controls">
-      <button type="submit">下載 Excel</button>
+      <button type="submit">{{'下載 Excel 月報' if monthly else '下載 Excel'}}</button>
       <a href="{{url_for('home', **filters)}}">返回總覽</a>
     </div>
   </form>
@@ -3273,40 +3278,56 @@ EXPORT_OPTIONS_TEMPLATE = """
 """
 
 
-def render_export_options(selected, error=""):
-    filters = overview_filters(True)
+def render_export_options(selected, error="", *, monthly=False):
+    manager = admin()
+    filters = overview_filters(manager)
+    for key in ("from_month", "to_month"):
+        if request.args.get(key):
+            filters[key] = request.args[key]
     return page(
-        EXPORT_OPTIONS_TEMPLATE, columns=EXPORT_COLUMNS, selected=selected, filters=filters,
+        EXPORT_OPTIONS_TEMPLATE, columns=MONTHLY_EXPORT_COLUMNS if monthly else EXPORT_COLUMNS,
+        selected=selected, filters=filters, manager=manager, monthly=monthly,
         extra_filters=any(key not in ("from_month", "to_month") for key in filters), error=error,
     ), (400 if error else 200)
 
 
 @app.get("/export/options")
 def export_options():
-    if not admin():
-        abort(403)
     return render_export_options(set(EXPORT_COLUMNS))
 
 
-@app.get("/export")
-def export():
+@app.get("/monthly-report/options")
+def monthly_report_options():
+    return render_export_options(set(MONTHLY_EXPORT_COLUMNS), monthly=True)
+
+
+def export_excel(monthly=False):
     manager = admin()
-    selected_columns = set(EXPORT_COLUMNS) if manager else None
-    if manager and request.args.get("select_columns") == "1":
+    available_columns = set(MONTHLY_EXPORT_COLUMNS if monthly else EXPORT_COLUMNS)
+    selected_columns = available_columns
+    if request.args.get("select_columns") == "1":
         selected_columns = set(request.args.getlist("columns"))
-        if not selected_columns or not selected_columns.issubset(EXPORT_COLUMNS):
-            return render_export_options(selected_columns.intersection(EXPORT_COLUMNS), "請至少選擇一個有效的匯出欄位。")
+        if not selected_columns or not selected_columns.issubset(available_columns):
+            return render_export_options(
+                selected_columns.intersection(available_columns), "請至少選擇一個有效的匯出欄位。", monthly=monthly,
+            )
     try:
-        months = month_range() if manager else ("", "")
+        months = month_range(monthly=monthly)
     except ValueError as error:
-        return render_export_options(selected_columns, str(error))
-    reports = filter_reports(accessible_reports(), months, update_date=manager)
-    if manager:
-        reports.sort(key=lambda entry: (
-            report_update_date(*entry) or datetime.date.min, entry[0]["id"],
-        ), reverse=True)
+        return render_export_options(selected_columns, str(error), monthly=monthly)
+    reports = filter_reports(accessible_reports(), months, update_date=True)
+    reports.sort(key=lambda entry: (
+        report_update_date(*entry) or datetime.date.min, entry[0]["id"],
+    ), reverse=True)
     with tempfile.TemporaryDirectory(prefix="tdl-report-excel-") as directory:
         workbook = openpyxl.Workbook()
+        if monthly:
+            workbook.remove(workbook.active)
+            sheets = write_report_sheets(workbook, reports, directory, monthly=True, selected_columns=selected_columns)
+            start, end = months
+            period = start if start == end else f"{start}_{end}"
+            return send_workbook(workbook, f"TDL_月報_{period}.xlsx", sheets)
+
         summary = workbook.active
         summary.title = "匯總"
         sheets = write_report_sheets(
@@ -3317,21 +3338,14 @@ def export():
         return send_workbook(workbook, "RD_reports.xlsx", [summary, *sheets])
 
 
+@app.get("/export")
+def export():
+    return export_excel()
+
+
 @app.get("/monthly-report")
 def monthly_report():
-    if not admin():
-        abort(403)
-    try:
-        start, end = month_range(monthly=True)
-    except ValueError as error:
-        abort(400, str(error))
-    reports = filter_reports(accessible_reports(), (start, end))
-    with tempfile.TemporaryDirectory(prefix="tdl-report-excel-") as directory:
-        workbook = openpyxl.Workbook()
-        workbook.remove(workbook.active)
-        sheets = write_report_sheets(workbook, reports, directory, monthly=True)
-        period = start if start == end else f"{start}_{end}"
-        return send_workbook(workbook, f"TDL_月報_{period}.xlsx", sheets)
+    return export_excel(monthly=True)
 
 
 @app.get("/monthly-kpi")
