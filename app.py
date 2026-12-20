@@ -1056,6 +1056,13 @@ REPORT_LIST_STYLE = """
 .report-customer-toggle::before {content:"＋"}
 .report-customer[open] .report-customer-toggle::before {content:"−"}
 .report-customer-table {overflow:auto}
+.follow-up-list {border:0; margin:0}
+.follow-up-list summary {flex-wrap:wrap}
+.follow-up-title {font-size:1.35rem; font-weight:700}
+.follow-up-counts {margin-left:auto; display:flex; flex-wrap:wrap; gap:.65rem; font-size:.92rem}
+.follow-up-counts strong {color:#a12936}
+.follow-up-list[open] .follow-up-expand, .follow-up-list:not([open]) .follow-up-collapse {display:none}
+.follow-up-content {padding-top:.65rem}
 </style>
 """
 
@@ -1098,7 +1105,22 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
   {% if admin %}<a class="btn" href="{{url_for('users')}}">使用者清單</a>{% endif %}
 </div>
 <section aria-labelledby="follow-up-title" style="overflow:auto">
-  <h2 id="follow-up-title">下階段追蹤日期</h2>
+  {% if admin %}
+    <details class="report-customer follow-up-list">
+      <summary>
+        <span class="report-customer-toggle" aria-hidden="true"></span>
+        <span class="follow-up-title" id="follow-up-title">下階段追蹤日期</span>
+        <span class="follow-up-counts">
+          <span>共 {{follow_ups|length}} 筆</span>
+          {% if follow_up_counts['已逾期'] %}<strong>逾期 {{follow_up_counts['已逾期']}} 筆</strong>{% endif %}
+          {% if follow_up_counts['今天'] %}<strong>今日 {{follow_up_counts['今天']}} 筆</strong>{% endif %}
+        </span>
+        <span class="follow-up-expand">展開</span><span class="follow-up-collapse">收合</span>
+      </summary>
+      <div class="follow-up-content">
+  {% else %}
+    <h2 id="follow-up-title">下階段追蹤日期</h2>
+  {% endif %}
   {% if follow_ups %}
     <table>
       <thead>
@@ -1120,6 +1142,7 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
   {% else %}
     <p>目前沒有設定下階段追蹤日期的專案。</p>
   {% endif %}
+  {% if admin %}</div></details>{% endif %}
 </section>
 <nav class="grid report-group-shortcuts" aria-label="報告分區">
   {% for state, rows in report_groups.items() %}
@@ -1306,6 +1329,7 @@ def home():
     ), reverse=True)
     report_groups = {state: [] for state in REPORT_STATES}
     manageable_groups = set()
+    follow_ups = next_follow_ups(accessible, datetime.datetime.now(TAIPEI).date())
     for row, data in reports:
         state = report_state(row["state"])
         report_groups[state].append((row, data))
@@ -1322,7 +1346,7 @@ def home():
         filter_state=LEGACY_REPORT_STATES.get(request.args.get("state"), request.args.get("state")),
         export_filters=overview_filters(manager),
         updated_dates=updated_dates, search_fields=SEARCH_FIELDS,
-        follow_ups=next_follow_ups(accessible, datetime.datetime.now(TAIPEI).date()),
+        follow_ups=follow_ups, follow_up_counts=Counter(item[3] for item in follow_ups),
     ), (400 if month_error else 200)
 
 
