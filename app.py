@@ -25,7 +25,6 @@ import openpyxl
 from lxml import etree
 from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.cell.text import InlineFont
-from openpyxl.comments import Comment
 from openpyxl.drawing.image import Image as ExcelImage
 from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
 from openpyxl.utils.units import pixels_to_EMU, pixels_to_points
@@ -2903,9 +2902,8 @@ def write_full_text_sheet(workbook, overflow, *, show_report_id=True):
                 sheet.row_dimensions[cell.row].height = wrapped_lines(chunk, 108, 11) * 16 + 5
         target = openpyxl.utils.quote_sheetname(sheet.title)
         source.hyperlink = Hyperlink(
-            ref=source.coordinate, location=f"{target}!D{locations[key]}", tooltip="查看完整文字",
+            ref=source.coordinate, location=f"{target}!D{locations[key]}", tooltip="點擊查看完整文字",
         )
-        source.comment = Comment(f"這段文字較長，點擊儲存格可在「{sheet.title}」工作表查看全文。", "TDL")
     sheet.auto_filter.ref = sheet.dimensions
     return sheet
 
@@ -2930,22 +2928,23 @@ def cache_excel_picture(file, image_cache, directory, content=None):
 
 def write_excel_pictures(sheet, cell, pictures, width, font_size):
     if not pictures:
-        return 0
+        return 0, None
     captions = str(cell.value or "")
     unavailable = [name for name, filename in pictures if filename is None]
     if unavailable:
         captions = "\n".join(filter(None, (captions, *(f"無法讀取圖片｜{name}" for name in unavailable))))
     files = [filename for _, filename in pictures if filename is not None]
     caption_height = wrapped_lines(captions, width, font_size) * (font_size + 4) + 5
+    full_caption = None
     if caption_height > 125:
-        cell.comment = Comment(captions, "TDL")
-        captions = f"{len(pictures)} 張圖片，檔名請見註解"
+        full_caption = captions
+        captions = f"{len(pictures)} 張圖片，點擊查看完整檔名"
         if unavailable:
             captions += f"（{len(unavailable)} 張無法讀取）"
         caption_height = wrapped_lines(captions, width, font_size) * (font_size + 4) + 5
     set_excel_text(cell, captions)
     if not files:
-        return caption_height
+        return caption_height, full_caption
     alignment = copy(cell.alignment)
     alignment.vertical = "bottom"
     cell.alignment = alignment
@@ -2974,7 +2973,7 @@ def write_excel_pictures(sheet, cell, pictures, width, font_size):
             ),
         )
         sheet.add_image(image)
-    return caption_height + pixels_to_points(rows * slot_height + gap * (rows + 1))
+    return caption_height + pixels_to_points(rows * slot_height + gap * (rows + 1)), full_caption
 
 
 def write_report_table(sheet, reports, layout, monthly=False, *, prepared, overflow,
@@ -3056,7 +3055,10 @@ def write_report_table(sheet, reports, layout, monthly=False, *, prepared, overf
             runs = styles.get(label, ())
             set_excel_text(cell, visible, runs)
             if label == "圖" and pictures:
-                height = max(height, write_excel_pictures(sheet, cell, pictures, width, font_size))
+                picture_height, full_caption = write_excel_pictures(sheet, cell, pictures, width, font_size)
+                height = max(height, picture_height)
+                if full_caption:
+                    overflow.append((cell, report["id"], label, full_caption, ()))
             elif wrap:
                 required = wrapped_lines(text, width, font_size) * (font_size + 5) + 5
                 height = max(height, required)
@@ -3123,6 +3125,32 @@ def write_report_sheets(workbook, reports, directory, summary=None, monthly=Fals
     return sheets
 
 
+def preserve_excel_rich_text(string, tag):
+    # Separate whitespace-only runs can make Excel reject rich text. Attach them to
+    # adjacent text while retaining every character and the visible runs' formatting.
+    runs = string.findall(f"{tag}r")
+    if runs and all(not (run.find(f"{tag}t").text or "").strip() for run in runs):
+        text = "".join(run.find(f"{tag}t").text or "" for run in runs)
+        for run in runs:
+            string.remove(run)
+        etree.SubElement(string, f"{tag}t").text = text
+    else:
+        for run in runs:
+            value = run.find(f"{tag}t").text or ""
+            if value.strip():
+                continue
+            if (previous := run.getprevious()) is not None:
+                text = previous.find(f"{tag}t")
+                text.text = (text.text or "") + value
+            elif (following := run.getnext()) is not None:
+                text = following.find(f"{tag}t")
+                text.text = value + (text.text or "")
+            string.remove(run)
+    for text in string.iter(f"{tag}t"):
+        if text.text and text.text.strip() != text.text:
+            text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+
+
 def write_compatible_excel(original, result):
     """Use a shared string table for Excel interoperability, including rich text runs."""
     spreadsheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -3146,6 +3174,7 @@ def write_compatible_excel(original, result):
                     if inline is None:
                         cell.attrib.pop("t")
                         continue
+                    preserve_excel_rich_text(inline, tag)
                     inline.tag = f"{tag}si"
                     key = etree.tostring(inline, with_tail=False)
                     if key not in indices:
@@ -3166,7 +3195,7 @@ def write_compatible_excel(original, result):
         if count:
             strings.set("count", str(count))
             strings.set("uniqueCount", str(len(strings)))
-            target.writestr("xl/sharedStrings.xml", etree.tostring(strings, encoding="UTF-8"))
+            target.writestr("xl/sharedStrings.xml", etree.tostring(strings, encoding="UTF-8", xml_declaration=True, standalone=True))
             etree.SubElement(content_types, f"{{{content_type}}}Override", PartName="/xl/sharedStrings.xml",
                              ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml")
             ids = {relation.get("Id") for relation in workbook_rels}
@@ -3177,6 +3206,13 @@ def write_compatible_excel(original, result):
                              Id=f"rId{number}", Type=string_relationship, Target="sharedStrings.xml")
         target.writestr("[Content_Types].xml", etree.tostring(content_types, encoding="UTF-8"))
         target.writestr("xl/_rels/workbook.xml.rels", etree.tostring(workbook_rels, encoding="UTF-8"))
+
+
+def save_compatible_workbook(workbook, result):
+    with tempfile.TemporaryFile() as original:
+        workbook.save(original)
+        original.seek(0)
+        write_compatible_excel(original, result)
 
 
 def send_workbook(workbook, filename, report_sheets):
@@ -3194,10 +3230,7 @@ def send_workbook(workbook, filename, report_sheets):
                 cell.alignment = openpyxl.styles.Alignment(wrap_text=True, vertical="top")
     result = tempfile.TemporaryFile()
     try:
-        with tempfile.TemporaryFile() as original:
-            workbook.save(original)
-            original.seek(0)
-            write_compatible_excel(original, result)
+        save_compatible_workbook(workbook, result)
         length = result.tell()
         result.seek(0)
         response = send_file(result, download_name=filename, as_attachment=True)
@@ -3283,7 +3316,8 @@ def write_personal_backup(archive, account, reports, history, stamp, directory):
     write_report_table(sheet, excel_rows, layout, prepared=prepared, overflow=overflow)
     write_full_text_sheet(workbook, overflow)
     excel = Path(directory) / "工作報告.xlsx"
-    workbook.save(excel)
+    with excel.open("wb") as result:
+        save_compatible_workbook(workbook, result)
     archive.write(excel, "工作報告.xlsx", compress_type=ZIP_STORED)
     archive.writestr("報告與歷程.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
 
