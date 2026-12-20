@@ -15,12 +15,14 @@ from functools import cache
 from hashlib import sha256
 from math import ceil
 from pathlib import Path
+from shutil import copyfileobj
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
 import click
 import openpyxl
+from lxml import etree
 from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.cell.text import InlineFont
 from openpyxl.comments import Comment
@@ -2832,6 +2834,9 @@ def wrapped_lines(text, width, font_size):
 
 
 def set_excel_text(cell, text, runs=(), start=0):
+    if not text:
+        cell.value = None
+        return
     if not runs:
         cell.value = text
         cell.data_type = "s"
@@ -3118,6 +3123,62 @@ def write_report_sheets(workbook, reports, directory, summary=None, monthly=Fals
     return sheets
 
 
+def write_compatible_excel(original, result):
+    """Use a shared string table for Excel interoperability, including rich text runs."""
+    spreadsheet = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    content_type = "http://schemas.openxmlformats.org/package/2006/content-types"
+    relationships = "http://schemas.openxmlformats.org/package/2006/relationships"
+    string_relationship = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"
+    tag = f"{{{spreadsheet}}}"
+    strings = etree.Element(f"{tag}sst", nsmap={None: spreadsheet})
+    indices = {}
+    count = 0
+
+    with ZipFile(original) as source, ZipFile(result, "w", ZIP_DEFLATED) as target:
+        for info in source.infolist():
+            name = info.filename
+            if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"):
+                sheet = etree.fromstring(source.read(info))
+                for cell in sheet.iter(f"{tag}c"):
+                    if cell.get("t") != "inlineStr":
+                        continue
+                    inline = cell.find(f"{tag}is")
+                    if inline is None:
+                        cell.attrib.pop("t")
+                        continue
+                    inline.tag = f"{tag}si"
+                    key = etree.tostring(inline, with_tail=False)
+                    if key not in indices:
+                        indices[key] = len(strings)
+                        strings.append(copy(inline))
+                    value = etree.Element(f"{tag}v")
+                    value.text = str(indices[key])
+                    cell.replace(inline, value)
+                    cell.set("t", "s")
+                    count += 1
+                target.writestr(copy(info), etree.tostring(sheet, encoding="UTF-8"))
+            elif name not in ("[Content_Types].xml", "xl/_rels/workbook.xml.rels"):
+                with source.open(info) as file, target.open(copy(info), "w") as output:
+                    copyfileobj(file, output)
+
+        content_types = etree.fromstring(source.read("[Content_Types].xml"))
+        workbook_rels = etree.fromstring(source.read("xl/_rels/workbook.xml.rels"))
+        if count:
+            strings.set("count", str(count))
+            strings.set("uniqueCount", str(len(strings)))
+            target.writestr("xl/sharedStrings.xml", etree.tostring(strings, encoding="UTF-8"))
+            etree.SubElement(content_types, f"{{{content_type}}}Override", PartName="/xl/sharedStrings.xml",
+                             ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml")
+            ids = {relation.get("Id") for relation in workbook_rels}
+            number = len(ids) + 1
+            while f"rId{number}" in ids:
+                number += 1
+            etree.SubElement(workbook_rels, f"{{{relationships}}}Relationship",
+                             Id=f"rId{number}", Type=string_relationship, Target="sharedStrings.xml")
+        target.writestr("[Content_Types].xml", etree.tostring(content_types, encoding="UTF-8"))
+        target.writestr("xl/_rels/workbook.xml.rels", etree.tostring(workbook_rels, encoding="UTF-8"))
+
+
 def send_workbook(workbook, filename, report_sheets):
     for sheet in workbook:
         if sheet in report_sheets:
@@ -3133,7 +3194,10 @@ def send_workbook(workbook, filename, report_sheets):
                 cell.alignment = openpyxl.styles.Alignment(wrap_text=True, vertical="top")
     result = tempfile.TemporaryFile()
     try:
-        workbook.save(result)
+        with tempfile.TemporaryFile() as original:
+            workbook.save(original)
+            original.seek(0)
+            write_compatible_excel(original, result)
         length = result.tell()
         result.seek(0)
         response = send_file(result, download_name=filename, as_attachment=True)
