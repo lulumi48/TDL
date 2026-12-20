@@ -1841,6 +1841,9 @@ FOLLOW_UP_DIALOG = """
 
 EDIT_TEMPLATE = """
 <style>
+.edit-heading {display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.65rem}
+.edit-heading h2 {margin:.4rem 0}
+.edit-back {background:#e8eff6; color:#18324b}
 .uploads {margin: 1.3rem 0; display: grid; gap: 1rem}
 .uploads h3 {margin: 0 0 .45rem}
 .drop-zone {display:block; padding: .95rem; border: 2px dashed #a9bfd4; border-radius: 8px; background:#f6f9fc}
@@ -1901,7 +1904,10 @@ EDIT_TEMPLATE = """
   {% endif %}
 {% endmacro %}
 <section>
-  <h2>工作報告 {{i or '新增'}}</h2>
+  <div class="edit-heading">
+    <h2>工作報告 {{i or '新增'}}</h2>
+    <a class="btn edit-back" href="{{url_for('home', _anchor='reports-list')}}">返回總覽</a>
+  </div>
   <p>{{current_state}}　{{r.source if r else ''}}</p>
   {% if error %}<p role="alert">{{error}}</p>{% endif %}
   {% if notice %}<p role="status">{{notice}}</p>{% endif %}
@@ -2015,6 +2021,7 @@ EDIT_TEMPLATE = """
     {% if editable %}
       <button name="action" value="save">儲存草稿</button>
       <button name="action" value="submit">提交報告</button>
+      <a class="btn edit-back" href="{{url_for('home', _anchor='reports-list')}}">返回總覽</a>
       {% if not r %}
         <a class="btn" href="{{url_for('import_reports')}}">匯入 Excel</a>
       {% else %}
@@ -2042,6 +2049,9 @@ EDIT_TEMPLATE = """
     {% endif %}
     {% if r and r.owner==session.user and current_state=='完成' %}
       <button name="action" value="reopen">轉回草稿</button>
+    {% endif %}
+    {% if not editable %}
+      <a class="btn edit-back" href="{{url_for('home', _anchor='reports-list')}}">返回總覽</a>
     {% endif %}
   </form>
 </section>
