@@ -62,6 +62,18 @@ APPLICATION_TERMS = (
 )
 APPLICATION_PATTERNS = tuple((label, re.compile(pattern)) for label, pattern in APPLICATION_TERMS)
 POWER_TERMS = re.compile(r"電源|电源|供電|供电|功率轉換|\b(?:psu|ups|bbu|hvdc|ac[ -/]*dc|dc[ -/]*dc)\b")
+TOPIC_PATTERNS = {
+    "客訴處理": re.compile(r"(?<![無无非])客[訴诉]|客退|客[戶户](?:端)?(?:品質|质量)?異常|客[戶户](?:端)?(?:品质|质量)?异常|customer complaints?"),
+    "模塊電感專案": re.compile(
+        r"(?:模[塊块組组]|多相)(?:式|型)?\s*(?:[電电]感|inductors?)|[電电]感(?:模[塊块組组])|"
+        r"\b(?:tlvr|clvr|multi[ -]?phase inductors?|module inductors?)\b"
+    ),
+    "SST專案": re.compile(r"固[態态體体][變变][壓压]器|solid[ -]state transformers?|(?<![a-z])sst(?![a-z])"),
+    "電源專案": re.compile(
+        POWER_TERMS.pattern + r"|\b(?:pfc|crps|atx|poe|power supply|power supplies|power[ -]modules?|power converters?|power conversion)\b"
+    ),
+}
+CUSTOMER_QUALITY_TITLE = re.compile(r"品質異常|品质异常|質量異常|质量异常|\b(?:8d|rma)\b")
 ADOPTION_STAGES = {"已導入", "已量產", "入bom"}
 EQUIPMENT_TERMS = re.compile(
     r"儀器|仪器|設備|设备|機台|机台|實驗桌|实验桌|測試機|测试机|量測機|量测机|"
@@ -171,6 +183,7 @@ class DepartmentProject:
     people: frozenset
     application: str
     adopted: bool
+    topics: frozenset
 
 
 @dataclass(frozen=True)
@@ -325,6 +338,20 @@ def classify_application(entries):
     return leaders[0] if len(leaders) == 1 else "待確認"
 
 
+def classify_project_topics(entries):
+    fields = ("專案名稱", "專案內容", "進度說明", "備註", "客戶類型")
+    topics = set()
+    for entry in entries:
+        data = entry.data
+        customer_quality = data["客戶名稱"] and CUSTOMER_QUALITY_TITLE.search(normalized(data["專案名稱"]))
+        if data["專案類別"] == "FAE/客訴" or customer_quality:
+            topics.add("客訴處理")
+        for label, pattern in TOPIC_PATTERNS.items():
+            if label not in topics and any(pattern.search(normalized(data[field])) for field in fields):
+                topics.add(label)
+    return frozenset(topics)
+
+
 def department_projects(people, cutoff):
     owners = {entry.id: index for index, (_, reports) in enumerate(people) for entry in reports}
     entries = list(normalize_work(entry for _, reports in people for entry in reports))
@@ -332,6 +359,7 @@ def department_projects(people, cutoff):
         DepartmentProject(
             project_summary(group, cutoff), frozenset(owners[entry.id] for entry in group),
             classify_application(group), normalized(group[0].data["客戶狀態"]) in ADOPTION_STAGES,
+            classify_project_topics(group),
         )
         for group in group_projects(entries)
     ]
@@ -703,6 +731,47 @@ def add_customer_analysis(deck, sample, period, projects, names, types):
     ])
 
 
+def add_topic_analysis(deck, sample, period, projects, people):
+    for topic in TOPIC_PATTERNS:
+        group = [entry for entry in projects if topic in entry.topics]
+        slide = person_slide(deck, sample, "部門研發 KPI 月報｜主題整理", period, topic)
+        done = completed(group)
+        metric_strip(slide, (
+            ("專案件數", len(group)), ("已完成", done),
+            ("未結案", len(group) - done), ("逾期追蹤", overdue(group)),
+        ))
+        if not group:
+            text_box(slide, 0.92, 3.16, 11.77, 0.5, "本期沒有辨識到相關專案。", 17, MUTED)
+            department_footnote(slide, "依所選期間內的案名、專案類別、內容與進度辨識及合併同名專案。")
+            continue
+        statuses = Counter(entry.project.status for entry in group)
+        status_text = "　".join(f"{status} {count} 件" for status, count in statuses.most_common())
+        text_box(slide, 0.92, 2.86, 11.77, 0.31, clip(f"執行狀態　{status_text}", 116), 14, ACCENT, True)
+        customers = group_analysis((entry for entry in group if entry.project.customer),
+                                   lambda entry: customer_key(entry.project.customer))
+        names = "　".join(f"{project_customer(entries[0].project)} {len(entries)} 件"
+                          for _, entries in customers[:5])
+        text_box(slide, 0.92, 3.24, 11.77, 0.31,
+                 clip(f"主要客戶（共 {len(customers)} 家）　{names or '未填客戶'}", 116), 14, INK, True)
+        ranked = sorted(group, key=lambda entry: project_priority(entry.project), reverse=True)
+        rows = [("客戶", "專案", "負責人員", "最新處理進度", "狀態與追蹤")]
+        notes = [f"{topic}　共 {len(group)} 件", "各客戶專案件數",
+                 *(f"{project_customer(entries[0].project)}　{len(entries)} 件" for _, entries in customers),
+                 "全部相關專案明細"]
+        for index, entry in enumerate(ranked):
+            project = entry.project
+            owners = "、".join(people[owner_index][0] for owner_index in sorted(entry.people))
+            if index < IMPORTANT_LIMIT:
+                rows.append((clip(project_customer(project), 22), clip(project.title, 36), clip(owners, 18),
+                             clip(project.progress or "尚未填寫進度。", 84),
+                             f"{clip(project.status, 20)}\n{follow_up_label(project)}"))
+            notes.append(f"{project_note(project)}\n參與人員 {owners}")
+        data_table(slide, 0.92, 3.65, (1.85, 2.72, 1.48, 3.80, 1.92),
+                   [0.35] + [0.65] * (len(rows) - 1), rows, 12)
+        department_footnote(slide, "各主題獨立統計，專案可同時歸入多個主題。完整專案與來源見簡報備註。", y=6.78)
+        slide.notes_slide.notes_text_frame.text = "\n\n".join(notes)
+
+
 def add_trio_analysis(deck, sample, period, projects, people):
     trio = sorted((entry for entry in projects if customer_key(entry.project.customer) == "trio"),
                   key=lambda entry: project_priority(entry.project), reverse=True)
@@ -850,6 +919,7 @@ def write_kpi_presentation(output, people, start, end, cutoff, template):
     customer_applications = group_analysis(projects, lambda entry: entry.project.customer_application)
     add_project_analysis(deck, sample, period, projects, cutoff)
     add_customer_analysis(deck, sample, period, projects, names, types)
+    add_topic_analysis(deck, sample, period, projects, people)
     add_application_analysis(deck, sample, period, projects, customer_applications)
     add_trio_analysis(deck, sample, period, projects, people)
     for person, entries in people:
