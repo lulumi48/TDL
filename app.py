@@ -268,6 +268,14 @@ def report_updated_at(report):
     return updated.astimezone(TAIPEI) if updated.tzinfo else updated.replace(tzinfo=TAIPEI)
 
 
+def report_update_date(report, data):
+    date = calendar_date(data.get("更新日期", ""))
+    if date:
+        return date
+    updated = report_updated_at(report)
+    return updated.date() if updated else None
+
+
 def report_month(report, data):
     activity = report_activity_date(report, data)
     return activity.isoformat()[:7] if activity else ""
@@ -962,7 +970,7 @@ def registered_report_owners():
         }
 
 
-def filter_reports(visible, months=("", ""), *, owner_accounts=None):
+def filter_reports(visible, months=("", ""), *, owner_accounts=None, update_date=False):
     find_keyword = search_matcher(request.args.get("q", ""), exact=request.args.get("search_mode") == "phrase")
     owner = request.args.get("owner", "")
     if owner and owner_accounts is None and admin():
@@ -979,7 +987,11 @@ def filter_reports(visible, months=("", ""), *, owner_accounts=None):
         personnel = (row["owner"], row["owner_display"])
         status = report_state(row["state"])
         if start or end:
-            month = report_month(row, data)
+            if update_date:
+                date = report_update_date(row, data)
+                month = date.isoformat()[:7] if date else ""
+            else:
+                month = report_month(row, data)
             if not month or (start and month < start) or (end and month > end):
                 continue
         values = (data[field],) if field and field in SEARCH_FIELDS else (*personnel, status, *data.values())
@@ -1162,7 +1174,7 @@ HOME_TEMPLATE = REPORT_LIST_STYLE + """
     <button>搜尋</button>
     {% if export_filters %}<a href="{{url_for('home')}}">清除篩選</a>{% endif %}
     <a class="btn" href="{{url_for('import_reports')}}">匯入 Excel</a>
-    <a class="btn" href="{{url_for('export', **export_filters)}}">匯出 Excel</a>
+    <a class="btn" href="{{url_for('export_options' if admin else 'export', **export_filters)}}">匯出 Excel</a>
     {% if admin %}
       <button type="submit" formaction="{{url_for('monthly_report')}}">產生月報（Excel）</button>
       <button type="submit" formaction="{{url_for('monthly_kpi')}}">產生 KPI 月報（PPT）</button>
@@ -2722,27 +2734,32 @@ def append_literal(sheet, values):
             cell.data_type = "s"
 
 
-def manager_sheets(workbook, reports):
-    customers = workbook.create_sheet("客戶統計")
-    customers.append(["客戶名稱", "報告數"])
-    for name, count in customer_statistics(reports).most_common():
-        append_literal(customers, [name, count])
+def manager_sheets(workbook, reports, selected_columns):
+    if "客戶名稱" in selected_columns:
+        customers = workbook.create_sheet("客戶統計")
+        customers.append(["客戶名稱", "報告數"])
+        for name, count in customer_statistics(reports).most_common():
+            append_literal(customers, [name, count])
 
-    analysis = workbook.create_sheet("客戶分析")
-    analysis.append(["客戶名稱", "客戶類型", "執行狀態", "報告數"])
     dimensions = ["客戶名稱", "客戶類型", "執行狀態"]
-    groups = Counter(tuple(data.get(k, "").strip() for k in dimensions) for _, data in reports)
-    for key, count in sorted(groups.items()):
-        append_literal(analysis, [*key, count])
+    if set(dimensions).issubset(selected_columns):
+        analysis = workbook.create_sheet("客戶分析")
+        analysis.append([*dimensions, "報告數"])
+        groups = Counter(tuple(data.get(k, "").strip() for k in dimensions) for _, data in reports)
+        for key, count in sorted(groups.items()):
+            append_literal(analysis, [*key, count])
 
-    sales = workbook.create_sheet("業績對應")
     columns = ["客戶名稱", "專案名稱"]
-    sales.append(["系統編號", *columns])
-    for row, data in reports:
-        append_literal(sales, [row["id"], *(data.get(k, "") for k in columns)])
+    if {"系統編號", *columns}.issubset(selected_columns):
+        sales = workbook.create_sheet("業績對應")
+        sales.append(["系統編號", *columns])
+        for row, data in reports:
+            append_literal(sales, [row["id"], *(data.get(k, "") for k in columns)])
 
 
 EXPORT_DATE_FIELDS = (OPENING_DATE, "更新日期", "預計結案日期", FOLLOW_UP_DATE)
+EXPORT_METADATA_FIELDS = ("系統編號", "帳號", "報告狀態", "來源", "系統更新時間")
+EXPORT_COLUMNS = (*FIELDS, *EXPORT_METADATA_FIELDS)
 EXPORT_LONG_FIELDS = ("專案內容", "進度說明", "備註", "圖", "來源")
 EXPORT_WIDTHS = {"圖": 39.6, "備註": 24, "來源": 28, "系統更新時間": 35}
 EXPORT_WRAPPED_FIELDS = (*RICH_FIELDS, "專案名稱", "備註", "圖")
@@ -2822,11 +2839,11 @@ def excel_text_chunks(text):
         yield start, text[start:]
 
 
-def write_full_text_sheet(workbook, overflow):
+def write_full_text_sheet(workbook, overflow, *, show_report_id=True):
     if not overflow:
         return None
     sheet = workbook.create_sheet("完整文字")
-    sheet.append(["報告編號", "欄位", "分段", "全文"])
+    sheet.append(["報告編號" if show_report_id else "報告位置", "欄位", "分段", "全文"])
     for cell, width in zip(sheet[1], (16, 20, 10, 108)):
         cell.font = openpyxl.styles.Font(bold=True, color="FFFFFF")
         cell.fill = openpyxl.styles.PatternFill("solid", fgColor="23466D")
@@ -2838,7 +2855,8 @@ def write_full_text_sheet(workbook, overflow):
         if key not in locations:
             locations[key] = sheet.max_row + 1
             for part, (start, chunk) in enumerate(excel_text_chunks(text), 1):
-                sheet.append([report_id, label, part])
+                identifier = report_id if show_report_id else f"{source.parent.title}!{source.coordinate}"
+                sheet.append([identifier, label, part])
                 cell = sheet.cell(sheet.max_row, 4)
                 cell.alignment = openpyxl.styles.Alignment(wrap_text=True, vertical="top")
                 set_excel_text(cell, chunk, runs, start)
@@ -2919,7 +2937,8 @@ def write_excel_pictures(sheet, cell, pictures, width, font_size):
     return caption_height + pixels_to_points(rows * slot_height + gap * (rows + 1))
 
 
-def write_report_table(sheet, reports, layout, monthly=False, *, prepared, overflow, admin_summary=False):
+def write_report_table(sheet, reports, layout, monthly=False, *, prepared, overflow,
+                       admin_summary=False, selected_columns=None, use_update_date=False):
     columns = {cell.value: cell.column for cell in layout[1]}
     headers = list(columns)
     headers.extend(field for field in FIELDS if field not in columns)
@@ -2931,15 +2950,17 @@ def write_report_table(sheet, reports, layout, monthly=False, *, prepared, overf
             if any(filename for _, filename in pictures)
         }
         reports = sorted(reports, key=lambda entry: entry[0]["id"] not in with_pictures)
-    headers.extend(("系統編號", "帳號", "報告狀態", "來源", "系統更新時間"))
+    headers.extend(EXPORT_METADATA_FIELDS)
     if monthly:
         headers.append("報告月份")
+    if selected_columns is not None:
+        headers = [label for label in headers if label in selected_columns]
     sheet.append(headers)
     sheet.sheet_view.zoomScale = layout.sheet_view.zoomScale
     sheet.sheet_view.showGridLines = layout.sheet_view.showGridLines
     sheet.sheet_format.defaultRowHeight = layout.sheet_format.defaultRowHeight
     sheet.row_dimensions[1].height = layout.row_dimensions[1].height
-    sheet.freeze_panes = layout.freeze_panes or "A2"
+    sheet.freeze_panes = (layout.freeze_panes or "A2") if len(headers) > 1 else "A2"
 
     body_columns = []
     for header in sheet[1]:
@@ -2977,6 +2998,8 @@ def write_report_table(sheet, reports, layout, monthly=False, *, prepared, overf
         for label in EXPORT_DATE_FIELDS:
             raw = data.get(label, "")
             values[label] = calendar_date(raw) or raw
+        if use_update_date:
+            values["更新日期"] = report_update_date(report, data) or values["更新日期"]
         height = sheet.sheet_format.defaultRowHeight
         for index, (label, style, width, wrap, font_size) in enumerate(body_columns, 1):
             cell = sheet.cell(row_number, index)
@@ -3000,26 +3023,31 @@ def write_report_table(sheet, reports, layout, monthly=False, *, prepared, overf
     sheet.auto_filter.ref = sheet.dimensions
 
 
-def excel_report_parts(data, image_cache, directory):
-    return report_rich_text(data), [
+def excel_report_parts(data, image_cache, directory, *, include_images=True):
+    pictures = [
         (item["name"], cache_excel_picture(item["file"], image_cache, directory))
         for item in data.get("_attachments", []) if item["kind"] == "image"
-    ]
+    ] if include_images else []
+    return report_rich_text(data), pictures
 
 
-def write_report_sheets(workbook, reports, directory, summary=None, monthly=False, *, admin_summary=False):
+def write_report_sheets(workbook, reports, directory, summary=None, monthly=False, *,
+                        admin_summary=False, selected_columns=None):
     template, profiles = export_layout()
     workbook.loaded_theme = template.loaded_theme
     default_layout = template["5"]
     image_cache = {}
+    include_images = selected_columns is None or "圖" in selected_columns
     prepared = {
-        report["id"]: excel_report_parts(json.loads(report["data"]), image_cache, directory)
+        report["id"]: excel_report_parts(json.loads(report["data"]), image_cache, directory,
+                                         include_images=include_images)
         for report, _ in reports
     }
     overflow = []
     if summary is not None:
         write_report_table(
             summary, reports, default_layout, prepared=prepared, overflow=overflow, admin_summary=admin_summary,
+            selected_columns=selected_columns, use_update_date=admin_summary,
         )
     personnel = {}
     for report, data in reports:
@@ -3035,13 +3063,18 @@ def write_report_sheets(workbook, reports, directory, summary=None, monthly=Fals
         display = rows[0][0]["owner_display"] or owner
         title = re.sub(r"[\\/*?:\[\]]", "_", display)[:28].strip("'") or "使用者"
         sheet = workbook.create_sheet(title)
-        write_report_table(sheet, rows, layouts[owner] or default_layout, monthly, prepared=prepared, overflow=overflow)
+        write_report_table(
+            sheet, rows, layouts[owner] or default_layout, monthly, prepared=prepared, overflow=overflow,
+            selected_columns=selected_columns, use_update_date=admin_summary,
+        )
         sheets.append(sheet)
     if monthly and not sheets:
         sheet = workbook.create_sheet("無符合資料")
         write_report_table(sheet, [], default_layout, monthly, prepared=prepared, overflow=overflow)
         return [sheet]
-    if detail := write_full_text_sheet(workbook, overflow):
+    if detail := write_full_text_sheet(
+        workbook, overflow, show_report_id=selected_columns is None or "系統編號" in selected_columns,
+    ):
         sheets.append(detail)
     return sheets
 
@@ -3176,21 +3209,111 @@ def backup():
         raise
 
 
+EXPORT_OPTIONS_TEMPLATE = """
+<style>
+  .export-settings{max-width:960px;margin:16px auto}
+  .export-settings fieldset{border:1px solid #dce5ed;border-radius:8px;padding:16px;margin:18px 0;min-width:0}
+  .export-settings legend{font-size:17px;font-weight:600;padding:0 6px}
+  .export-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px 14px}
+  .export-fields label{display:flex;align-items:center;gap:9px;margin:0;padding:8px;border-radius:5px;background:#f1f5f9;cursor:pointer}
+  .export-fields input{width:auto;margin:0;accent-color:#245d98}
+  .export-controls{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:0 0 12px}
+  .export-controls .secondary{background:#e8eff6;color:#18324b}
+  .export-error{color:#a12222;font-weight:600}
+</style>
+<section class="export-settings" aria-labelledby="export-title">
+  <h2 id="export-title">匯出 Excel 設定</h2>
+  {% if error %}<p class="export-error" role="alert">{{error}}</p>{% endif %}
+  <form method="get" action="{{url_for('export')}}">
+    <input type="hidden" name="select_columns" value="1">
+    {% for key, value in filters.items() if key not in ('from_month','to_month') %}
+      <input type="hidden" name="{{key}}" value="{{value}}">
+    {% endfor %}
+    <fieldset>
+      <legend>更新日期範圍</legend>
+      <div class="grid">
+        <label>起始月份<input type="month" name="from_month" value="{{filters.get('from_month','')}}"></label>
+        <label>結束月份<input type="month" name="to_month" value="{{filters.get('to_month','')}}"></label>
+      </div>
+      <p class="muted">依報告的更新日期篩選，未填或無效時採系統更新時間。留空可匯出不限月份的報告。</p>
+      {% if extra_filters %}<p class="muted">已套用總覽的人員、關鍵字或報告狀態篩選條件。</p>{% endif %}
+    </fieldset>
+    <fieldset>
+      <legend>選擇匯出欄位</legend>
+      <div class="export-controls">
+        <button type="button" class="secondary" id="export-select-all">全選</button>
+        <button type="button" class="secondary" id="export-clear-all">取消全選</button>
+        <span id="export-count" aria-live="polite">已選 {{selected|length}} 個欄位</span>
+      </div>
+      <div class="export-fields" id="export-fields">
+        {% for column in columns %}
+          <label><input type="checkbox" name="columns" value="{{column}}" {% if column in selected %}checked{% endif %}>{{column}}</label>
+        {% endfor %}
+      </div>
+      <p class="muted">欄位設定套用到匯總及所有人員工作表，統計工作表依所選欄位產生。</p>
+    </fieldset>
+    <div class="export-controls">
+      <button type="submit">下載 Excel</button>
+      <a href="{{url_for('home', **filters)}}">返回總覽</a>
+    </div>
+  </form>
+</section>
+<script nonce="{{g.csp_nonce}}">
+  const fields = [...document.querySelectorAll('#export-fields input')];
+  const count = document.getElementById('export-count');
+  const updateCount = () => { count.textContent = `已選 ${fields.filter(field => field.checked).length} 個欄位`; };
+  document.getElementById('export-select-all').addEventListener('click', () => {
+    fields.forEach(field => { field.checked = true; }); updateCount();
+  });
+  document.getElementById('export-clear-all').addEventListener('click', () => {
+    fields.forEach(field => { field.checked = false; }); updateCount();
+  });
+  fields.forEach(field => field.addEventListener('change', updateCount));
+</script>
+"""
+
+
+def render_export_options(selected, error=""):
+    filters = overview_filters(True)
+    return page(
+        EXPORT_OPTIONS_TEMPLATE, columns=EXPORT_COLUMNS, selected=selected, filters=filters,
+        extra_filters=any(key not in ("from_month", "to_month") for key in filters), error=error,
+    ), (400 if error else 200)
+
+
+@app.get("/export/options")
+def export_options():
+    if not admin():
+        abort(403)
+    return render_export_options(set(EXPORT_COLUMNS))
+
+
 @app.get("/export")
 def export():
     manager = admin()
+    selected_columns = set(EXPORT_COLUMNS) if manager else None
+    if manager and request.args.get("select_columns") == "1":
+        selected_columns = set(request.args.getlist("columns"))
+        if not selected_columns or not selected_columns.issubset(EXPORT_COLUMNS):
+            return render_export_options(selected_columns.intersection(EXPORT_COLUMNS), "請至少選擇一個有效的匯出欄位。")
     try:
         months = month_range() if manager else ("", "")
     except ValueError as error:
-        abort(400, str(error))
-    reports = filter_reports(accessible_reports(), months)
+        return render_export_options(selected_columns, str(error))
+    reports = filter_reports(accessible_reports(), months, update_date=manager)
+    if manager:
+        reports.sort(key=lambda entry: (
+            report_update_date(*entry) or datetime.date.min, entry[0]["id"],
+        ), reverse=True)
     with tempfile.TemporaryDirectory(prefix="tdl-report-excel-") as directory:
         workbook = openpyxl.Workbook()
         summary = workbook.active
         summary.title = "匯總"
-        sheets = write_report_sheets(workbook, reports, directory, summary=summary, admin_summary=manager)
+        sheets = write_report_sheets(
+            workbook, reports, directory, summary=summary, admin_summary=manager, selected_columns=selected_columns,
+        )
         if manager:
-            manager_sheets(workbook, reports)
+            manager_sheets(workbook, reports, selected_columns)
         return send_workbook(workbook, "RD_reports.xlsx", [summary, *sheets])
 
 
