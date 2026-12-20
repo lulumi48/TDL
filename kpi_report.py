@@ -56,7 +56,7 @@ APPLICATION_TERMS = (
     (NETWORK, r"網通|网通|交換器|交换机|路由器|基地台|光通訊|光通信|\b(?:router|ethernet|pon|telecom)\b"),
     (AUTO, r"車[用載規]|车[用载规]|汽車|汽车|電動車|电动车|新能源[車车]|\b(?:bev|phev|ev|automotive|aec[- ]?q\d+)\b"),
     ("工業／自動化", r"工業|工业|機器人|机器人|自動化|自动化|\b(?:ipc|plc|robotics?)\b"),
-    (CONSUMER, r"消費性|消費電子|消费电子|消费性|筆電|筆記型電腦|手机|手機|平板電腦|穿戴|\b(?:notebook|laptop|smartphone|tablet|atx)\b"),
+    (CONSUMER, r"消費性|消費電子|消费电子|消费性|筆電|筆記型電腦|手机|手機|平板電腦|穿戴|桌上型?[電电][腦脑]|桌面[電电][腦脑]|桌[機机]|[台臺]式(?:[電电][腦脑]|[機机])|\b(?:notebook|laptop|smartphone|tablet|atx|desktops?)\b"),
     ("醫療", r"醫療|医疗|醫電|\bmedical\b"),
     (RENEWABLE, r"新能源(?![汽車车])|儲能|储能|逆變器|逆变器|光伏|太陽能|太阳能|風電|风电|\b(?:bess|ess|inverter)\b"),
 )
